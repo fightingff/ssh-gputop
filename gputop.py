@@ -20,7 +20,7 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Optional
 
-VERSION = "2.7.6"
+VERSION = "2.7.7"
 TARGET_PATTERNS = ("gpu*", "cuda*", "nvidia*", "4090*", "5090*")
 EXCLUDED_HOSTS = {"github.com", "gitlab.com", "gitee.com", "bitbucket.org",
                   "ssh.github.com"}

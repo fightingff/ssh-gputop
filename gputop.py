@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Terminal dashboard for NVIDIA GPUs on SSH hosts. Python 3.9+, OpenSSH."""
 import argparse
+from bisect import bisect_right
+from functools import lru_cache
 import asyncio
 import csv
 import curses
@@ -20,7 +22,7 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Optional
 
-VERSION = "2.9.2"
+VERSION = "2.10.1"
 TARGET_PATTERNS = ("gpu*", "cuda*", "nvidia*", "4090*", "5090*")
 EXCLUDED_HOSTS = {"github.com", "gitlab.com", "gitee.com", "bitbucket.org",
                   "ssh.github.com"}
@@ -50,7 +52,7 @@ GPU_CARD_ROLES = {
 # Restrict ps to PIDs returned by nvidia-smi. A failed ps lookup can mean a process
 # exited between the two queries, so keep the GPU data and report unknown owners.
 REMOTE_PROBE = r"""export LC_ALL=C
-gpu_query=--query-gpu=index,name,uuid,utilization.gpu,memory.used,memory.total,temperature.gpu,power.draw,power.limit
+gpu_query=--query-gpu=index,name,uuid,utilization.gpu,memory.used,memory.total,temperature.gpu,power.draw,power.limit,memory.free
 app_query=--query-compute-apps=gpu_uuid,pid,used_memory,process_name
 fmt=--format=csv,noheader,nounits
 smi() {
@@ -205,6 +207,7 @@ class GPU:
     temp: Optional[float]
     power: Optional[float]
     limit: Optional[float]
+    free: Optional[float] = None
 
     @property
     def memory_ratio(self):
@@ -223,7 +226,8 @@ class GPU:
         return "low" if ratio <= LOW_VRAM_RATIO else None
 
     def free_memory_label(self):
-        return f"余{max(0, self.total - self.used) / 1024:.1f}G"
+        free = self.free if self.free is not None and self.free <= self.total else self.total - self.used
+        return f"余{max(0, free) / 1024:.1f}G"
 
 
 @dataclass(frozen=True)
@@ -358,16 +362,17 @@ def parse_probe(stdout):
     gpus = {}
     for row in csv.reader(sections["GPU"], skipinitialspace=True):
         cols = [clean(value.strip()) for value in row]
-        if len(cols) != 9 or not re.fullmatch(r"\d+", cols[0]) or not cols[2]:
+        if len(cols) not in (9, 10) or not re.fullmatch(r"\d+", cols[0]) or not cols[2]:
             continue
         name = re.sub(r"^(?:NVIDIA (?:GeForce )?|Tesla )", "", cols[1])
-        util, used, total, temp, power, limit = map(number, cols[3:])
+        util, used, total, temp, power, limit = map(number, cols[3:9])
+        free = number(cols[9]) if len(cols) == 10 else None
         if util is not None and util > 100:
             util = None
         index = int(cols[0])
         if index in missing:
             continue
-        gpus[index] = GPU(index, name, cols[2], util, used, total, temp, power, limit)
+        gpus[index] = GPU(index, name, cols[2], util, used, total, temp, power, limit, free)
     if not gpus:
         errors = "\n".join(line for line in sections["GPU"] if not line.startswith("!failed "))
         return Result(error=diagnostic(errors, "未检测到 NVIDIA GPU"))
@@ -722,7 +727,7 @@ def demo_snapshot(host, index, step):
         used = int(512 * wave if idle else vram * (0.22 + 0.14 * (i + 1) + 0.03 * wave))
         uuid = f"GPU-{host}-{i}"
         gpus.append(GPU(i, name, uuid, util, used, vram, 39 + round(util * .48),
-                        31 + round(util * 2.7), 450))
+                        31 + round(util * 2.7), 450, vram - used))
         if not idle:
             user = users[(i + index) % len(users)]
             command = (f"/home/{user}/.venv/bin/python -u /srv/experiments/vision/{scripts[i]}"
@@ -1166,6 +1171,10 @@ class Palette:
     # Foreground, background, and fallback foreground/background for eight-color terminals.
     COLORS = {
         "base": (252, 232, 7, -1),
+        "vacant": (48, 232, 2, -1),
+        "vacant_trail": (29, 232, 2, -1),
+        "overhead": (247, 232, 7, -1),
+        "overhead_trail": (241, 232, 7, -1),
         "normal": (252, 232, 7, -1),
         "muted": (247, 232, 7, -1),
         "aqua": (87, 232, 6, -1),
@@ -1253,6 +1262,8 @@ class Palette:
         COLORS[metal + "_mid"] = (middle, 234, basic, -1)
         COLORS[metal + "_dim"] = (deep, 234, basic, -1)
         COLORS[metal + "_badge"] = (232, fg, 0, basic)
+    for hue, tint in (("vacant", 158), ("gold", 230), ("silver", 195), ("bronze", 223)):
+        COLORS[hue + "_glint"] = (tint, 232, 7, -1)
     COLORS["ghost"] = (242, 232, 7, -1)
     for hue, shadow in zip(RANK_COLORS, (136, 31, 166, 98, 35, 132, 32, 36, 172, 37)):
         COLORS[hue + "_trail"] = (shadow, 232, COLORS[hue][2], -1)
@@ -1952,13 +1963,187 @@ class UserUsage:
         return " · ".join(notes)
 
 
+def share_label(ratio):
+    if ratio is None:
+        return "—"
+    if 0 < ratio < .0005:
+        return "<0.1%"
+    return f"{ratio:.1%}"
+
+
+class VramSplit:
+    """Reconcile per-process readings against each physical card before summing."""
+    def __init__(self, samples, usage, idle=False, max_used=None):
+        self.total = self.free = self.assigned = 0
+        self.cards = self.skipped = self.estimated = self.conflicts = 0
+        self.amounts = {}
+        per_card = defaultdict(Counter)
+        for row in usage.total.rows:
+            if row.gpu and row.proc.memory is not None:
+                per_card[row.host, row.gpu.uuid][row.proc.user] += row.proc.memory
+        for host, sample in samples:
+            if sample is None:
+                continue
+            for gpu in sample.gpus:
+                if idle and not gpu.idle(max_used):
+                    continue
+                free = gpu.free
+                if not gpu.total or (free is None and gpu.used is None):
+                    self.skipped += 1
+                    continue
+                if free is None:
+                    free = gpu.total - gpu.used
+                    self.estimated += 1
+                if not 0 <= free <= gpu.total:
+                    self.skipped += 1
+                    continue
+                self.cards += 1
+                self.total += gpu.total
+                self.free += free
+                owners = per_card[host, gpu.uuid]
+                # GPU and process queries can straddle a job start. Never invent
+                # per-user amounts or let one inconsistent card eat another's free space.
+                if sum(owners.values()) > gpu.total - free:
+                    self.conflicts += 1
+                    continue
+                for name, amount in owners.items():
+                    self.amounts[name] = self.amounts.get(name, 0) + amount
+                    self.assigned += amount
+        self.other = max(0, self.total - self.free - self.assigned)
+        self.parts = [("空闲显存", self.free, "vacant", "")]
+        self.parts.extend((name, self.amounts.get(name), usage.tones[name], name) for name in usage.names)
+        self.parts.append(("其他占用", self.other, "overhead", ""))
+
+    def ratio(self, value):
+        return value / self.total if self.total and value is not None else None
+
+    def share(self, name):
+        return self.ratio(self.amounts.get(name) if name else self.assigned)
+
+    def note(self):
+        notes = []
+        if self.skipped:
+            notes.append(f"{self.skipped} 卡未计")
+        if self.estimated:
+            notes.append("空闲估算")
+        if self.conflicts:
+            notes.append(f"{self.conflicts} 卡归属待核")
+        return " · ".join(notes)
+
+
+@lru_cache(maxsize=8)
+def ring_cells(cols, rows):
+    """Sample the dial on the terminal's 2 x 4 Braille grid once per size."""
+    cells = defaultdict(list)
+    large = rows >= 12
+    inner, outer = (.65, .89) if large else (.53, 1)
+
+    def sample(x, y, angle, radius):
+        bit = BRAILLE_MASKS[y % 4][x % 2]
+        cells[y // 4, x // 2].append((bit, angle, radius))
+
+    for y in range(4 * rows):
+        for x in range(2 * cols):
+            u = (x + .5) / cols - 1
+            v = (y + .5) / (2 * rows) - 1
+            radius = math.hypot(u, v)
+            if inner <= radius <= outer:
+                sample(x, y, (math.atan2(u, -v) / math.tau) % 1, radius)
+    if large:
+        # Project every tick onto the grid so none disappear on small dials.
+        for tick in range(48):
+            angle = tick / 48
+            for radius in ((.94, .98) if tick % 4 == 0 else (.98,)):
+                x = int(cols * (1 + radius * math.sin(math.tau * angle)))
+                y = int(2 * rows * (1 - radius * math.cos(math.tau * angle)))
+                sample(x, y, angle, radius)
+    return [(row, col, dots) for (row, col), dots in cells.items()]
+
+
+def share_digits(c, cx, cy, percent, tone):
+    """Centered, three rows high and at most 14 columns wide."""
+    value = percent.rstrip("%")
+    if value == "100.0":
+        value = "100"
+    prefix = value.startswith("<")
+    value = value.lstrip("<")
+    for line in range(3):
+        text = " ".join(("▄" if line == 2 else " ") if digit == "." else NUMBER_ART[digit][line]
+                        for digit in value)
+        if prefix:
+            text = ("<" if line == 1 else " ") + text
+        if percent.endswith("%"):
+            text += "%" if line == 2 else " "
+        color = tone + "_glint" if line == 0 and tone + "_glint" in Palette.COLORS else tone
+        c.put(cy + line - 1, cx - len(text) // 2, text, color, True)
+
+
+def draw_ring(c, x, y, cols, rows, split, selected, phase, targets):
+    if not split.total or rows < 3:
+        return
+    edges, sectors = [], []
+    used = 0
+    for part in split.parts:
+        if part[1]:
+            used += part[1]
+            edges.append(used / split.total)
+            sectors.append(part)
+    for row, col, samples in ring_cells(cols, rows):
+        # At a boundary only show dots of the dominant sector, so a partial
+        # cell never paints one user's capacity in another user's color.
+        masks = {}
+        for bit, angle, radius in samples:
+            i = min(bisect_right(edges, angle), len(edges) - 1)
+            start = edges[i - 1] if i else 0
+            if rows >= 12 and radius < .9 and len(edges) > 1:
+                gap = min(.048 / rows, (edges[i] - start) * .09)
+                if min(angle - start, edges[i] - angle) < gap:
+                    continue
+            masks[i] = masks.get(i, 0) | bit
+        if not masks:
+            continue
+        i = max(masks, key=lambda j: bin(masks[j]).count("1"))
+        _, _, tone, name = sectors[i]
+        active = not selected or name == selected
+        mask = masks[i]
+        _, angle, radius = min((s for s in samples if s[0] & mask), key=lambda s: s[2])
+        if not active or (rows >= 12 and radius < .67):
+            tone += "_trail"
+        elif phase is not None and 0 <= phase - angle < .028:
+            tone = "normal"
+        c.put(y + row, x + col, chr(0x2800 | mask), tone, active)
+        targets.append((x + col, y + row, 1, 1, name))
+
+
+def dial_readout(c, cx, cy, rows, split, part):
+    label, amount, tone, _ = part
+    percent = share_label(split.ratio(amount))
+    if rows < 12:
+        c.put(cy, cx - width(percent) // 2, percent, tone, True)
+        return
+    share_digits(c, cx, cy, percent, tone)
+    offset = 3 if rows >= 15 else 2
+    for delta, text, color in [(-offset, label, tone), (offset, process_size(amount), "normal")]:
+        text = shorten(text, rows - 2)
+        c.put(cy + delta, cx - width(text) // 2, text, color, True)
+
+
 def active_samples(nodes, now):
     return [(node.host, node.current if node.fresh_at(now) else None) for node in nodes]
 
 
 def print_users(monitor, args):
-    usage = UserUsage(active_samples(monitor.nodes, time.monotonic()), idle=args.idle,
-                      max_used=args.max_used, user=args.user)
+    samples = active_samples(monitor.nodes, time.monotonic())
+    usage = UserUsage(samples, idle=args.idle, max_used=args.max_used, user=args.user)
+    if getattr(args, "pie", False):
+        split = VramSplit(samples, usage, args.idle, args.max_used)
+        size = process_size(split.total) if split.total else "—"
+        print(f"gputop  显存分布  在线 {usage.online}/{len(samples)}  总容量 {size}  "
+              f"{split.cards} GPU  {usage.notice()}  {split.note()}".rstrip())
+        if split.total:
+            for label, amount, _, _ in split.parts:
+                print(f"{share_label(split.ratio(amount)):>7}  {process_size(amount):>11}  {label}")
+        return
     print(f"gputop  用户视图  在线 {usage.online}/{len(monitor.nodes)}  "
           f"进程显存 {usage.total.size}  {usage.total.pids} 进程  {usage.notice()}".rstrip())
     if not usage.names:
@@ -2143,6 +2328,7 @@ class UsersView:
     def __init__(self, user="", history=None):
         self.history = history or UserTrends()
         self.expanded = False
+        self.pie = False
         self.name = user
         self.query = ""
         self.index = self.start = 0
@@ -2167,6 +2353,7 @@ class UsersView:
         self.nodes = {node.host: node for node in nodes}
         previous = self.usage
         self.usage = UserUsage(samples, self.query, idle, max_used)
+        self.vram = VramSplit(samples, self.usage, idle, max_used)
         self.history.record(samples, self.usage, now, filters)
         if previous is None or previous.ranks != self.usage.ranks or previous.total.mib != self.usage.total.mib:
             self.motion_at = now
@@ -2255,7 +2442,7 @@ class UsersView:
             badge = f" {i + 1:02d} "
             c.put(top, left, badge, metal + "_badge", True)
             c.put(top, left + 4, "▸" if selected else " ", bright, True)
-            percent = f"{group.mib / self.usage.total.mib:.1%}" if self.usage.total.mib else "—"
+            percent = share_label(self.vram.share(name))
             size = group.size
             c.put(top, right - width(percent) - 1, percent, bright, True)
             paint_name(c, top + 1, center, w - 4, name, metal, phase)
@@ -2268,20 +2455,114 @@ class UsersView:
                 chart_y = top + 7
                 plot_trends(c, left + 2, chart_y, w - 4, bottom - chart_y - 1,
                             [(samples, color, bright)], trend_range([samples]), "chart_grid", phase)
-            c.meter(bottom, left + 2, w - 4, group.mib / self.usage.total.mib if self.usage.total.mib else 0,
+            c.meter(bottom, left + 2, w - 4, self.vram.share(name),
                     color, "card_edge", sweep=phase)
         return y + h
 
-    def chart(self, c, y):
+    def distribution(self, c, y, w, h, full):
+        split = self.vram
+        title = (" 总容量  " if full else " 显存分布  ") + (process_size(split.total) if split.total else "—")
+        if full and w >= 64 and split.total:
+            title += f"   {split.cards} GPU   ·   已用 {process_size(split.total - split.free)}"
+        hint = "p 收起" if self.pie else "p 放大"
+        c.band(y, 1, w, title, "panel", True)
+        if width(title) + width(hint) + 2 <= w:
+            c.put(y, w - width(hint), hint, "card_aqua", True)
+        if not split.total:
+            c.put(y + 1, 2, shorten("暂无可计入的显存读数", w - 2), "muted")
+            return
+        body = h - 1
+        ring_h = min(body, (w - (32 if full else 29)) * 10 // 21)
+        stacked = ring_h < 3 and body >= 8
+        if ring_h < 3:
+            ring_h = min(body // 2, (w - 2) // 2) if stacked else 0
+        if ring_h >= 14 and ring_h % 2 == 0:
+            ring_h -= 1  # Center the three-line number on a whole row.
+        ring_w = 2 * round(ring_h * 1.06) if full else round(ring_h * 2.12)
+        focus = next((part for part in split.parts if part[3] == self.name), split.parts[0])
+        left = 2
+        if ring_h:
+            pad_x = max(0, (w - ring_w - 52) // 4) if full else 0
+            phase = effect_phase(c.now, self.motion_at, SWEEP_SECONDS) if c.motion else None
+            ring_x = 1 + (w - ring_w) // 2 if stacked else left + pad_x
+            ring_y = y + 1 if stacked else y + 1 + (body - ring_h) // 2
+            draw_ring(c, ring_x, ring_y, ring_w, ring_h,
+                      split, focus[3], phase, self.targets)
+            if full and ring_h >= 7:
+                dial_readout(c, ring_x + ring_w // 2, ring_y + ring_h // 2, ring_h, split, focus)
+            if stacked:
+                y += ring_h
+                body -= ring_h
+            else:
+                left += pad_x * 2 + ring_w + 1
+        if not full and body >= 3 and w - left >= 26:
+            label, amount, tone, _ = focus
+            legend = body >= 5 and w - left >= 40
+            cy = y + 1 + (body - 1) // 2
+            cx = left + 7
+            share_digits(c, cx, cy, share_label(split.ratio(amount)), tone)
+            left += 16
+            if not legend:
+                c.put(cy - 1, left, shorten(label, w - left), tone, True)
+                c.put(cy, left, shorten(process_size(amount), w - left), "normal", True)
+                c.meter(cy + 1, left, w - left, split.ratio(amount), tone, "rule")
+                return
+            label = shorten(label, 14)
+            c.put(cy + 2, cx - width(label) // 2, label, tone, True)
+        room = w - left
+        users = split.parts[1:-1]
+        stride = 2 if full and (len(users) + 2) * 2 <= body else 1
+        slots = max(0, body // stride - 2)
+        pos = self.usage.names.index(self.name) if self.name in self.usage.names else 0
+        first = max(0, min(len(users) - slots, pos - slots // 2))
+        visible = users[first:first + slots]
+        if not full and len(users) > slots and slots:
+            first = min(first + int(pos >= first + slots - 1), len(users) - slots + 1)
+            shown = users[first:first + slots - 1]
+            rest = split.assigned - sum(row[1] or 0 for row in shown)
+            visible = shown + [(f"余{len(users) - len(shown)}人", rest, "muted", "")]
+        rows = [split.parts[0], *visible, split.parts[-1]]
+        if full and len(users) > slots and slots and w >= 70:
+            progress = f"用户 {first + 1}–{first + len(visible)}/{len(users)}"
+            if width(title) + width(hint) + width(progress) + 5 <= w:
+                c.put(y, w - width(hint) - width(progress) - 3, progress, "card_muted")
+        offset = (body - len(rows) * stride) // 2
+        if full and offset >= 1 and room >= 29:
+            c.put(y + offset, left + 2, "归属", "muted")
+            c.put(y + offset, w - 11, "显存", "muted")
+            c.put(y + offset, w - 4, "占比", "muted")
+        for i, (label, amount, tone, name) in enumerate(rows):
+            line = y + 1 + offset + stride * i
+            selected = bool(name and name == self.name)
+            ratio = split.ratio(amount)
+            size = process_size(amount)
+            if room < 28 and width(size) > 7:
+                size = f"{amount / 1024:.1f}G"
+            size_w = max(width(size), 7 if room < 28 else 10)
+            meter_w = min(28, room - size_w - 28) if room >= 48 and stride == 1 else 0
+            label_w = room - size_w - 10 - meter_w
+            if not name and label_w < 8:
+                label = {"空闲显存": "空闲", "其他占用": "其他"}.get(label, label)
+            c.put(line, left, "▸" if selected else "▰", tone, True)
+            c.put(line, left + 2, shorten(label, max(1, label_w)), tone, True)
+            if meter_w:
+                c.meter(line, left + label_w + 3, meter_w - 2, ratio, tone, "rule")
+            c.put(line, w - 7 - width(size), size, "normal", selected)
+            c.put(line, w - 6, share_label(ratio).rjust(6), tone, True)
+            if stride == 2:
+                c.meter(line + 1, left + 2, room - 2, ratio, tone, "rule")
+            self.targets.append((left, line, room, stride, name))
+
+    def chart(self, c, y, offset=0, height=None):
         names = self.usage.names
-        w = c.cols - 2
+        w = c.cols - 2 - offset
         expanded = self.expanded
-        h = max(3, c.height // 2 - 2) if expanded else min(7, max(3, c.height // 6 - 1))
+        h = max(3, c.height // 2 - 2) if expanded else height or min(7, max(3, c.height // 6 - 1))
         count = sum(point is not None for point in self.history.points)
         title = f" 全员显存趋势  {len(names)} 人"
         if count <= 1 and w >= 52:
             title += "  首次采样"
-        c.band(y, 1, w, title, "panel", True)
+        c.band(y, offset + 1, w, title, "panel", True)
         x = 3 + width(title)
         shown = names
         if self.name in names:
@@ -2290,11 +2571,11 @@ class UsersView:
         for i, name in enumerate(shown):
             room = w - x - 5
             if room < 7:
-                c.put(y, x, f"+{len(shown) - i}", "card_muted")
+                c.put(y, offset + x, f"+{len(shown) - i}", "card_muted")
                 break
             label = shorten("▰ " + name, min(19, room))
-            c.put(y, x, label, self.usage.tones[name], True)
-            self.targets.append((x, y, width(label), 1, name))
+            c.put(y, offset + x, label, self.usage.tones[name], True)
+            self.targets.append((offset + x, y, width(label), 1, name))
             x += width(label) + 2
         lines = []
         for name in shown:
@@ -2305,17 +2586,17 @@ class UsersView:
         phase = effect_phase(c.now, self.motion_at, SWEEP_SECONDS) if c.motion else None
         latest = lines[0][0][-1] if self.name in names and lines[0][0] else None
         label = f" {process_size(latest)} " if latest is not None and w >= 56 else ""
-        plot_trends(c, 14, y + 1, w - 13 - width(label), h, lines, limits, "rule", phase)
+        plot_trends(c, offset + 14, y + 1, w - 13 - width(label), h, lines, limits, "rule", phase)
         if label:
             row = plot_sample_y(latest, h, *limits) // 4
             tone = self.usage.tones[self.name]
-            c.put(y + 1 + row, w - width(label) + 1, label,
+            c.put(y + 1 + row, offset + w - width(label) + 1, label,
                   tone + "_badge" if tone in MEDALS else "tag_" + tone, True)
         ticks = 4 if h >= 11 else 2 if h >= 5 else 1
         for tick in range(ticks + 1):
             row = round(tick * (h - 1) / ticks)
             value = limits[1] - row * (limits[1] - limits[0]) / (h - 1)
-            c.put(y + row + 1, 1, f"{process_size(value):>11} ┤", "muted")
+            c.put(y + row + 1, offset + 1, f"{process_size(value):>11} ┤", "muted")
         if expanded:
             note = f"较早   ·   最近 {count} 次采样" if w >= 52 else "较早"
             c.put(y + h + 1, 2, note, "muted")
@@ -2342,8 +2623,8 @@ class UsersView:
         c.put(y, x + w - width(size) - 1, size, fg, True)
         if h < 2 or group is None:
             return
-        fraction = group.mib / u.total.mib if u.total.mib and size != "—" else None
-        ratio = f"{fraction:.1%}" if fraction is not None else "—"
+        fraction = self.vram.share(name)
+        ratio = share_label(fraction)
         phase = effect_phase(c.now, self.motion_at, SWEEP_SECONDS) if selected else None
         bar_color = tone + "_face" if tone in MEDALS else "card_aqua" if selected else tone
         samples = self.history.series(name) if name else []
@@ -2374,7 +2655,7 @@ class UsersView:
                 self.user_card(c, 1, y + 1 + i * stride, w, min(3, stride, room - i * stride), name)
             return y
         columns = max(1, min(count, c.cols // 27))
-        h = 2 if c.height >= 14 else 1
+        h = 2 if c.height >= 14 and c.height - y >= 9 else 1
         rows = min(math.ceil(count / columns), max(1, min(3, (c.height - y - 8) // h)))
         visible = columns * rows
         first = max(0, min(count - visible, pos - visible // 2))
@@ -2460,7 +2741,7 @@ class UsersView:
         u = self.usage
         c.strip(0, "  ▂▄▆ gputop    用户视图", "brand")
         if c.cols >= 64:
-            c.put(0, 27, "▰▰▰  显存排行榜", "gold_face", True)
+            c.put(0, 27, "▰▰▰  显存分布" if self.pie else "▰▰▰  显存排行榜", "gold_face", True)
         c.put(0, 2, "▂▄▆", "brand_aqua", True)
         scope = ("仅空闲  " if idle else "") + (f"/ {self.query}  " if self.query else "")
         tag = f"在线 {u.online}/{len(nodes)}" + ("   DEMO" if demo else "")
@@ -2472,7 +2753,7 @@ class UsersView:
         summary = f"进程显存 {u.total.size}   {len(u.names)} 用户   {u.total.pids} 进程"
         if u.total.pids != len(u.total.rows):
             summary += f"   {len(u.total.rows)} 条占用"
-        notice = u.notice()
+        notice = " · ".join(filter(None, (u.notice(), self.vram.note())))
         room = c.cols - 3
         if notice:
             if width(notice) + 26 > c.cols:
@@ -2482,11 +2763,33 @@ class UsersView:
             room = x - 3
         c.put(1, 2, shorten(summary, room), "aqua", True)
         y = 2
-        if u.leaders and not self.expanded and not dense and c.height >= 22 and c.cols >= 76:
-            y = self.podium(c, y)
-        if u.names and c.height >= 17 and (self.expanded or not dense):
-            y = self.chart(c, y)
-        y = self.selector(c, y, dense)
+        if self.pie:
+            self.split = 0
+            h = max(4, min(c.height - 6, round(c.height * .62)))
+            self.distribution(c, y, c.cols - 2, h, True)
+            y += h
+        else:
+            if not u.names and self.vram.total and not dense and c.height >= 14:
+                h = min(c.height - 6, round(c.height * .62))
+                self.distribution(c, y, c.cols - 2, h, True)
+                y += h
+            if u.leaders and not self.expanded and not dense and c.height >= 22 and c.cols >= 76:
+                y = self.podium(c, y)
+            if u.names and c.height >= 17 and (self.expanded or not dense):
+                if not self.expanded and c.cols >= 76:
+                    h = min(9, max(4, c.height // 5 + 1))
+                    if c.height - y <= 13:
+                        h = min(h, max(4, c.height - y - 8))
+                    w = max(36, min(66, math.ceil(c.cols * 5 / 11)))
+                    self.distribution(c, y, w, h, False)
+                    y = self.chart(c, y, w + 1, h - 1)
+                else:
+                    y = self.chart(c, y)
+            y = self.selector(c, y, dense)
+        if c.height - y < 3:
+            self.row_y = self.capacity = 0
+            Dashboard.footer(c, "p 收起  ←→ 用户  q 返回")
+            return 1
         preview = 4 if c.height - y >= 17 and not dense else 2 if c.height - y >= 10 else 0
         self.table(c, y, dense, preview)
         if self.rows and preview:
@@ -2501,7 +2804,8 @@ class UsersView:
                 command_line(c, y + i + 1, left + 1, line, "normal", "aqua")
         pos = f"{self.index + 1}/{len(self.rows)}" if self.rows else ""
         toggle = "t 收起" if self.expanded else "t 大图"
-        Dashboard.footer(c, f"←→ 用户  1–9 名次  {toggle}  ↑↓ 进程  Enter 命令  0 全部  / 搜索  v 紧凑  q 返回", pos)
+        pie_key = "p 收起" if self.pie else "p 饼图"
+        Dashboard.footer(c, f"{pie_key}  ←→ 用户  1–9 名次  {toggle}  ↑↓ 进程  Enter 命令  0 全部  / 搜索  v 紧凑  q 返回", pos)
         return self.capacity
 
 
@@ -2519,8 +2823,10 @@ class Dashboard:
         self.max_used = args.max_used
         self.selected = 0
         self.before_users = "overview"
-        self.view = "users" if getattr(args, "users", False) else "overview"
+        pie = getattr(args, "pie", False)
+        self.view = "users" if pie or getattr(args, "users", False) else "overview"
         self.users = UsersView(self.user, UserTrends(getattr(monitor, "interval", 5)))
+        self.users.pie = pie
         self.scroll = 0
         self.process = ProcessView()
         self.detail_cards = None
@@ -2718,10 +3024,11 @@ class Dashboard:
             self.move_scroll(self.page_size)
         elif key in (curses.KEY_PPAGE, "b"):
             self.move_scroll(-self.page_size)
-        elif key in ("a", "A") and self.view != "users":
+        elif (key in ("a", "A") and self.view != "users") or (key == "p" and self.view == "overview"):
             self.before_users = self.view
             self.view = "users"
             self.users = UsersView(self.user, self.users.history)
+            self.users.pie = key == "p"
             self.users.motion_at = time.monotonic()
             self.last_click = None
         elif self.view == "users":
@@ -2742,7 +3049,12 @@ class Dashboard:
                 self.users.move(10**9)
             elif key == "0":
                 self.users.choose("")
+            elif key in ("p", "P"):
+                self.users.pie = not self.users.pie
+                self.users.expanded = False
+                self.users.motion_at = time.monotonic()
             elif key in ("t", "T"):
+                self.users.pie = False
                 self.users.expanded = not self.users.expanded
                 self.users.motion_at = time.monotonic()
             elif isinstance(key, str) and len(key) == 1 and key in DIGIT_KEYS:
@@ -3121,7 +3433,7 @@ class Dashboard:
             self.host_rows[y] = index
 
         progress = f"{self.scroll + 1}–{self.scroll + len(page)}/{len(rows)}" if page else ""
-        self.footer(canvas, "Enter 详情  a 用户视图  v 布局  i 空闲  u 筛选  r 刷新  ? 帮助  q 退出", progress)
+        self.footer(canvas, "Enter 详情  a 用户视图  p 饼图  v 布局  i 空闲  u 筛选  r 刷新  ? 帮助  q 退出", progress)
 
     def render_card_line(self, canvas, y, node, batch, line, *, inset=1, detailed=False):
         cards_per_row = len(batch)
@@ -3474,7 +3786,8 @@ class Dashboard:
             "详情    ←→ / Tab 换节点 · q / Esc 返回",
             "用户    a 进入或返回 · ←→ 切换用户 · 0 全部 · / 搜索支持 host:主机",
             "排行    1–9 选择名次 · t 放大全员显存曲线 · v 紧凑布局",
-            "占比    按已知进程显存计算 · + 表示部分未知 · — 表示无读数",
+            "饼图    总览或用户页按 p · 绿色为空闲显存 · 灰色含未归属和筛掉的占用",
+            "占比    用户占可读总容量 · + 表示部分未知 · — 表示无读数",
             "布局    v 切换卡片和紧凑列表",
             "进程    ↑↓ 选中 · Enter / 双击看完整命令 · p 切换 GPU 概况",
             "搜索    / 按命令、用户或 PID · 支持 gpu:0 和 user:用户名",
@@ -3558,7 +3871,7 @@ def paint(text, tone, enabled=True):
 
 
 def print_nodes(monitor, args):
-    if getattr(args, "users", False):
+    if getattr(args, "users", False) or getattr(args, "pie", False):
         return print_users(monitor, args)
     nodes = monitor.nodes
     gpus = live_gpus(nodes)
@@ -3633,6 +3946,7 @@ def main(argv=None):
     parser.add_argument("-w", "--interval", type=valid_number, default=5.0, help="刷新间隔（秒，默认 5）")
     parser.add_argument("-t", "--timeout", type=valid_number, default=6.0, help="单次 SSH/GPU 探测超时（秒，默认 6）")
     parser.add_argument("-j", "--jobs", type=job_count, default=8, help="最大并发 SSH 探测数（默认 8）")
+    parser.add_argument("--pie", action="store_true", help="显示用户、空闲显存和其他占用的容量分布")
     parser.add_argument("-U", "--users", action="store_true", help="按用户汇总跨主机显存和 GPU 进程")
     parser.add_argument("-u", "--user", help="按 Linux 用户名筛选")
     parser.add_argument("-m", "--max-used", type=lambda value: valid_number(value, True),

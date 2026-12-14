@@ -213,7 +213,7 @@ class Users(unittest.TestCase):
         for cols, height in [(90, 24), (132, 32), (150, 42)]:
             with patch.object(g, "paint_name", wraps=g.paint_name) as titles, \
                     patch.object(g, "paint_digits", wraps=g.paint_digits) as digits:
-                podium = self.render(cols, height).split("全员显存趋势")[0]
+                podium = self.render(cols, height).split("显存分布")[0]
                 self.assertCountEqual([c.args[4] for c in titles.call_args_list], users)
                 self.assertEqual(digits.call_count, 12)
                 for call in titles.call_args_list:

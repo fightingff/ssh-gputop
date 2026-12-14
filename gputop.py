@@ -20,7 +20,7 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Optional
 
-VERSION = "2.7.7"
+VERSION = "2.9.2"
 TARGET_PATTERNS = ("gpu*", "cuda*", "nvidia*", "4090*", "5090*")
 EXCLUDED_HOSTS = {"github.com", "gitlab.com", "gitee.com", "bitbucket.org",
                   "ssh.github.com"}
@@ -50,13 +50,78 @@ GPU_CARD_ROLES = {
 # Restrict ps to PIDs returned by nvidia-smi. A failed ps lookup can mean a process
 # exited between the two queries, so keep the GPU data and report unknown owners.
 REMOTE_PROBE = r"""export LC_ALL=C
+gpu_query=--query-gpu=index,name,uuid,utilization.gpu,memory.used,memory.total,temperature.gpu,power.draw,power.limit
+app_query=--query-compute-apps=gpu_uuid,pid,used_memory,process_name
+fmt=--format=csv,noheader,nounits
+smi() {
+    if command -v timeout >/dev/null 2>&1; then
+        timeout -k 0.2 "${smi_limit:-1.5}" nvidia-smi "$@"
+    else
+        nvidia-smi "$@"
+    fi
+}
+
+# Run cards concurrently without writing files on the host. Keep each line
+# in a separate small write so multiple processes can share the same pipe.
+per_card() {
+    query=$1
+    shift
+    for id do
+        (
+            rows=$(smi "$query" "$fmt" -i "$id" 2>/dev/null)
+            rc=$?
+            if [ "$query" = "$gpu_query" ]; then
+                case "$rows" in "$id,"*) ;; *) rc=1 ;; esac
+            fi
+            if [ "$rc" -ne 0 ]; then
+                printf '!failed %s\n' "$id"
+            elif [ -n "$rows" ]; then
+                printf '%s\n' "$rows" | while IFS= read -r row; do printf '%s\n' "$row"; done
+            fi
+        ) &
+    done
+    wait
+}
+
 printf '\n__GPUTOP_V2_HOST_START__\n'
 awk '$1 == "cpu" { print; exit }' /proc/stat 2>/dev/null
 printf '\n__GPUTOP_V2_GPU__\n'
-nvidia-smi --query-gpu=index,name,uuid,utilization.gpu,memory.used,memory.total,temperature.gpu,power.draw,power.limit --format=csv,noheader,nounits 2>&1
-printf '\n__GPUTOP_V2_GPU_STATUS__ %s\n' "$?"
-apps=$(nvidia-smi --query-compute-apps=gpu_uuid,pid,used_memory,process_name --format=csv,noheader,nounits 2>&1)
-apps_status=$?
+gpus=$(smi "$gpu_query" "$fmt" 2>&1)
+gpu_status=$?
+case "$gpus" in *"Unable to determine"*|*"GPU is lost"*|"") gpu_status=1 ;; esac
+if [ "$gpu_status" -ne 0 ]; then
+    ids=
+    for dev in /dev/nvidia[0-9]*; do
+        id=${dev##*/nvidia}
+        case "$id" in *[!0-9]*|"") continue ;; esac
+        ids="$ids $id"
+    done
+    if [ -n "$ids" ] && command -v nvidia-smi >/dev/null 2>&1; then
+        recovered=$(per_card "$gpu_query" $ids)
+        gpus=$(printf '%s\n%s\n' "$gpus" "$recovered")
+    fi
+fi
+printf '%s\n__GPUTOP_V2_GPU_STATUS__ %s\n' "$gpus" "$gpu_status"
+
+# If GPU enumeration failed, skip the second all-device NVML call altogether.
+apps=
+apps_status=$gpu_status
+if [ "$gpu_status" -eq 0 ]; then
+    apps=$(smi "$app_query" "$fmt" 2>&1)
+    apps_status=$?
+    case "$apps" in *"Unable to determine"*|*"GPU is lost"*) apps_status=1 ;; esac
+fi
+if [ "$apps_status" -ne 0 ]; then
+    readable=$(printf '%s\n' "$gpus" | awk -F, '
+        NF >= 9 && $1 ~ /^[0-9]+$/ {ok[$1]=1}
+        /^!failed [0-9]+$/ {delete ok[substr($0,9)]}
+        END {for (id in ok) print id}
+    ')
+    if [ -n "$readable" ]; then
+        apps=$(per_card "$app_query" $readable)
+        apps_status=0
+    fi
+fi
 printf '__GPUTOP_V2_APPS__ %s\n%s\n__GPUTOP_V2_PS__\n' "$apps_status" "$apps"
 if [ "$apps_status" -eq 0 ] && [ -n "$apps" ]; then
     printf '%s\n' "$apps" | awk -F, '
@@ -232,6 +297,7 @@ class Snapshot:
     processes: list[Process]
     warning: str = ""
     telemetry: Telemetry = field(default_factory=Telemetry)
+    gpu_warning: str = ""
     owners: dict = field(init=False, repr=False)
 
     def __post_init__(self):
@@ -280,9 +346,15 @@ def parse_probe(stdout):
     gpu_sections = [key for key in sections if key not in {"HOST_START", "HOST"}]
     if gpu_sections != ["GPU", "GPU_STATUS", "APPS", "PS", "END"] or statuses.keys() != {"GPU_STATUS", "APPS"}:
         return Result(error="GPU 探测返回不完整")
-    if statuses["GPU_STATUS"]:
-        return Result(error=diagnostic("\n".join(sections["GPU"]), "nvidia-smi 执行失败"))
 
+    def failed_ids(section):
+        return {int(line[8:]) for line in sections[section] if re.fullmatch(r"!failed [0-9]+", line)}
+
+    def card_labels(indices):
+        return "GPU " + ", ".join(f"{idx:02d}" for idx in sorted(indices))
+
+    # Some NVML failures still return good CSV records alongside diagnostics.
+    missing = failed_ids("GPU")
     gpus = {}
     for row in csv.reader(sections["GPU"], skipinitialspace=True):
         cols = [clean(value.strip()) for value in row]
@@ -292,10 +364,19 @@ def parse_probe(stdout):
         util, used, total, temp, power, limit = map(number, cols[3:])
         if util is not None and util > 100:
             util = None
-        gpus[cols[2]] = GPU(int(cols[0]), name, cols[2], util, used, total, temp, power, limit)
+        index = int(cols[0])
+        if index in missing:
+            continue
+        gpus[index] = GPU(index, name, cols[2], util, used, total, temp, power, limit)
     if not gpus:
-        return Result(error=diagnostic("\n".join(sections["GPU"]), "未检测到 NVIDIA GPU"))
+        errors = "\n".join(line for line in sections["GPU"] if not line.startswith("!failed "))
+        return Result(error=diagnostic(errors, "未检测到 NVIDIA GPU"))
 
+    gpu_warning = ""
+    if missing:
+        gpu_warning = card_labels(missing) + " 读取失败"
+    elif statuses["GPU_STATUS"]:
+        gpu_warning = "整机查询异常，显示可读取的 GPU"
     warning = ""
     proc_rows = []
     if statuses["APPS"]:
@@ -314,13 +395,17 @@ def parse_probe(stdout):
             proc_rows.append(Process(uuid, pid, user, memory,
                                      command or clean(", ".join(row[3:]).strip()) or "—"))
         warnings = []
-        if any(proc.uuid not in gpus for proc in proc_rows):
+        app_failures = failed_ids("APPS")
+        if app_failures:
+            warnings.append(card_labels(app_failures) + " 进程查询失败")
+        uuids = {gpu.uuid for gpu in gpus.values()}
+        if any(proc.uuid not in uuids for proc in proc_rows):
             warnings.append("部分 GPU UUID 未映射，以 ? 标记")
         if any(proc.pid not in owners for proc in proc_rows):
             warnings.append("部分 PID 的用户无法读取")
         warning = " · ".join(warnings)
     telemetry = parse_telemetry(sections.get("HOST_START", ()), sections.get("HOST", ()))
-    return Result(Snapshot(sorted(gpus.values(), key=lambda gpu: gpu.index), proc_rows, warning, telemetry))
+    return Result(Snapshot([gpus[i] for i in sorted(gpus)], proc_rows, warning, telemetry, gpu_warning))
 
 
 async def stop_ssh(proc, read_task=None):
@@ -337,10 +422,12 @@ async def stop_ssh(proc, read_task=None):
 
 async def probe(host, timeout):
     started = time.monotonic()
+    # Up to three sequential rounds, leaving time for SSH, ps and cleanup.
+    remote = f"smi_limit={max(.05, timeout / 4):.3f}\n" + REMOTE_PROBE
     args = ["ssh", "-nT", "-o", "BatchMode=yes", "-o", "ClearAllForwardings=yes",
             "-o", "ControlMaster=no", "-o", "PermitLocalCommand=no",
             "-o", "ConnectionAttempts=1", "-o", f"ConnectTimeout={math.ceil(timeout)}",
-            "--", host, REMOTE_PROBE]
+            "--", host, remote]
     spawn = asyncio.create_task(asyncio.create_subprocess_exec(
         *args, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE, start_new_session=True))
     try:
@@ -882,7 +969,7 @@ def plot_sample_y(sample, height, bottom, top):
     return last_dot - round(min(1, max(0, (sample - bottom) / (top - bottom))) * last_dot)
 
 
-def braille_plot(samples, columns, height, stretch=False, bottom=0, top=100):
+def braille_plot(samples, columns, height, stretch=False, bottom=0, top=100, thick=False):
     """Plot recent samples on a two-by-four dot grid per terminal cell."""
     if columns <= 0 or height <= 0:
         return []
@@ -892,6 +979,9 @@ def braille_plot(samples, columns, height, stretch=False, bottom=0, top=100):
 
     def set_dot(x, y):
         dots[y // 4][x // 2] |= BRAILLE_MASKS[y % 4][x % 2]
+        if thick:
+            edge = y + 1 if y < 4 * height - 1 else y - 1
+            dots[edge // 4][x // 2] |= BRAILLE_MASKS[edge % 4][x % 2]
 
     for index, sample in enumerate(values):
         if sample is None:
@@ -1068,6 +1158,10 @@ def paint_card_row(canvas, y, x, room, node, gpu, line, max_used, *, detailed=Fa
     canvas.put(y, left + graph_width + 2, shorten(owner, room - graph_width - 6), normal)
 
 
+MEDALS = ("gold", "silver", "bronze")
+RANK_COLORS = MEDALS + ("violet", "good", "rose", "blue", "teal", "warn", "aqua")
+
+
 class Palette:
     # Foreground, background, and fallback foreground/background for eight-color terminals.
     COLORS = {
@@ -1148,6 +1242,22 @@ class Palette:
         "peak": (255, 234, 7, -1),
         "chart_grid": (238, 234, 4, -1),
     }
+    for metal, fg, bright, middle, deep, basic in (
+        ("gold", 220, 230, 214, 136, 3),
+        ("silver", 81, 195, 75, 32, 6),
+        ("bronze", 209, 223, 203, 130, 1),
+    ):
+        COLORS[metal] = (fg, 232, basic, -1)
+        COLORS[metal + "_face"] = (fg, 234, basic, -1)
+        COLORS[metal + "_light"] = (bright, 234, 7, -1)
+        COLORS[metal + "_mid"] = (middle, 234, basic, -1)
+        COLORS[metal + "_dim"] = (deep, 234, basic, -1)
+        COLORS[metal + "_badge"] = (232, fg, 0, basic)
+    COLORS["ghost"] = (242, 232, 7, -1)
+    for hue, shadow in zip(RANK_COLORS, (136, 31, 166, 98, 35, 132, 32, 36, 172, 37)):
+        COLORS[hue + "_trail"] = (shadow, 232, COLORS[hue][2], -1)
+        if hue in MEDALS:
+            COLORS[hue + "_face_trail"] = (shadow, 234, COLORS[hue][2], -1)
     COLORS.update({
         f"gpu_{state}_{role}": (fg, background, basic_fg, basic_bg)
         for role, (fg, _, basic_fg, basic_bg) in COLORS.items() if role in GPU_CARD_ROLES
@@ -1178,6 +1288,7 @@ class Palette:
 
 
 METER_COLORS = {
+    **{m + "_face": (m + "_dim", m + "_mid", m + "_light") for m in MEDALS},
     "card_aqua": ("card_aqua_deep", "rail_aqua", "rail_aqua_tip"),
     "card_violet": ("card_violet_deep", "rail_violet", "rail_violet_tip"),
     "telemetry_cpu": ("telemetry_cpu_deep", "rail_cpu", "rail_cpu_tip"),
@@ -1744,6 +1855,656 @@ class ProcessView:
         return page_size, f"{self.inspect_scroll + 1}–{end}/{len(wrapped)}"
 
 
+@dataclass(frozen=True)
+class Allocation:
+    host: str
+    gpu: Optional[GPU]
+    proc: Process
+
+    @property
+    def key(self):
+        return self.host, self.proc.user, self.proc.uuid, self.proc.pid
+
+    @property
+    def device(self):
+        return f"{self.gpu.index:02d}" if self.gpu else "?"
+
+    def matches(self, terms):
+        p = self.proc
+        fields = {"gpu": str(self.gpu.index) if self.gpu else "?", "host": self.host.casefold(),
+                  "user": p.user.casefold(), "pid": str(p.pid)}
+        text = f"{self.host} {p.user} {p.pid} {p.command}".casefold()
+        for term in terms:
+            key, sep, value = term.partition(":")
+            if sep and key in fields:
+                if fields[key] != value:
+                    return False
+            elif term not in text:
+                return False
+        return True
+
+
+@dataclass
+class Usage:
+    rows: list[Allocation]
+    mib: float = field(init=False)
+    missing: int = field(init=False)
+    pids: int = field(init=False)
+    cards: int = field(init=False)
+    hosts: int = field(init=False)
+
+    def __post_init__(self):
+        self.mib = sum(r.proc.memory or 0 for r in self.rows)
+        self.missing = sum(r.proc.memory is None for r in self.rows)
+        self.pids = len({(r.host, r.proc.pid) for r in self.rows})
+        self.cards = len({(r.host, r.proc.uuid) for r in self.rows})
+        self.hosts = len({r.host for r in self.rows})
+
+    @property
+    def size(self):
+        if self.missing and self.missing == len(self.rows):
+            return "—"
+        return process_size(self.mib) + ("+" if self.missing else "")
+
+
+class UserUsage:
+    """One entry per device allocation, but count a multi-GPU PID only once per host."""
+    def __init__(self, samples, query="", idle=False, max_used=None, user=""):
+        grouped = defaultdict(list)
+        self.online = self.partial = 0
+        terms = query.casefold().split()
+        for host, sample in samples:
+            if sample is None:
+                continue
+            self.online += 1
+            self.partial += int(bool(sample.warning or sample.gpu_warning))
+            devices = {gpu.uuid: gpu for gpu in sample.gpus}
+            for proc in sample.processes:
+                if user and proc.user != user:
+                    continue
+                gpu = devices.get(proc.uuid)
+                if idle and not (gpu and gpu.idle(max_used)):
+                    continue
+                row = Allocation(host, gpu, proc)
+                if not terms or row.matches(terms):
+                    grouped[proc.user].append(row)
+        self.users = {}
+        for name, rows in grouped.items():
+            rows.sort(key=lambda r: (r.host, r.gpu.index if r.gpu else sys.maxsize,
+                                     -(r.proc.memory if r.proc.memory is not None else -1), r.proc.pid))
+            self.users[name] = Usage(rows)
+        self.names = sorted(self.users, key=lambda name: (-self.users[name].mib, name.casefold(), name))
+        self.total = Usage([row for name in self.names for row in self.users[name].rows])
+        self.leaders = [name for name in self.names if name != "未知"
+                        and self.users[name].missing < len(self.users[name].rows)]
+        self.ranks = {name: i for i, name in enumerate(self.leaders, 1)}
+        self.tones = {name: RANK_COLORS[i] if i < len(RANK_COLORS) else server_accent(i - len(RANK_COLORS))
+                      for i, name in enumerate(self.leaders)}
+        for name in self.names:
+            self.tones.setdefault(name, "muted")
+
+    def notice(self):
+        notes = []
+        if self.partial:
+            notes.append(f"{self.partial} 台数据不全")
+        if self.total.missing:
+            notes.append(f"{self.total.missing} 条显存未知")
+        return " · ".join(notes)
+
+
+def active_samples(nodes, now):
+    return [(node.host, node.current if node.fresh_at(now) else None) for node in nodes]
+
+
+def print_users(monitor, args):
+    usage = UserUsage(active_samples(monitor.nodes, time.monotonic()), idle=args.idle,
+                      max_used=args.max_used, user=args.user)
+    print(f"gputop  用户视图  在线 {usage.online}/{len(monitor.nodes)}  "
+          f"进程显存 {usage.total.size}  {usage.total.pids} 进程  {usage.notice()}".rstrip())
+    if not usage.names:
+        print("没有匹配的 GPU 进程" if usage.online else "暂无在线节点")
+    for name in usage.names:
+        group = usage.users[name]
+        rank = usage.ranks.get(name)
+        label = f"{rank:02d}" if rank else "—"
+        print(f"\n{label}  {name}  {group.size}  {group.hosts} 台  {group.cards} GPU  {group.pids} 进程")
+        for row in group.rows:
+            proc = row.proc
+            task = proc.command if args.debug else task_command(proc.command)[0]
+            print(f"  {row.host}  GPU {row.device}  PID {proc.pid}  {process_size(proc.memory)}  {task}")
+
+
+class UserTrends:
+    """Keep only measured per-user totals, never historical process commands."""
+    def __init__(self, interval=5):
+        self.interval = interval
+        self.points = deque(maxlen=HISTORY_SIZE)
+        self.filters = self.scope = None
+        self.started = -math.inf
+
+    def record(self, samples, usage, now, filters):
+        # A different set of readable hosts or cards changes the basis of comparison.
+        scope = tuple((host, tuple(g.uuid for g in s.gpus), bool(s.warning), s.gpu_warning)
+                      for host, s in samples if s)
+        if filters != self.filters:
+            self.points.clear()
+            self.filters = filters
+        values = {name: u.mib if not u.missing else None for name, u in usage.users.items()}
+        if self.points and (scope != self.scope or now - self.started > self.interval * 2.5):
+            if self.points[-1] is not None:
+                self.points.append(None)
+        elif self.points and now - self.started < self.interval * .8:
+            # Several SSH results usually land together. Refine this point in place.
+            self.points[-1] = values if scope else None
+            return
+        self.started = now
+        self.scope = scope
+        self.points.append(values if scope else None)
+
+    def series(self, name):
+        return [point.get(name) if point is not None else None for point in self.points]
+
+
+def trend_range(series):
+    known = [v for line in series for v in line if v is not None]
+    if not known:
+        return 0, 1
+    low, high = min(known), max(known)
+    margin = max(10 if high >= 1024 else 1, (high - low) * .08)
+    return max(0, low - margin), high + margin
+
+
+def plot_trends(c, x, y, w, h, lines, limits, grid, phase):
+    """Composite curves at subcell resolution. The first series wins color ties."""
+    if w < 2 or h < 1:
+        return
+    low, high = limits
+    columns = w - 1  # Leave a separate column for current readings.
+    focused = len(lines) == 1 or any(tone == "ghost" for _, tone, _ in lines)
+    ink = [[None] * columns for _ in range(h)]
+    dots = [[0] * columns for _ in range(h)]
+    tips = {}
+    head = round(phase * (columns + 4)) if phase is not None else -1
+    for samples, tone, tip in reversed(lines):
+        active = tone != "ghost"
+        thick = active and (focused or len(lines) <= h or tone in MEDALS)
+        points = braille_plot(samples, columns, h, stretch=True, bottom=low, top=high, thick=thick)
+        trail = tone + "_trail" if tone + "_trail" in Palette.COLORS else tone
+        for row, line in enumerate(points):
+            for match in re.finditer(r"\S+", line):
+                for col in range(match.start(), match.end()):
+                    mask = ord(line[col]) - 0x2800
+                    if active and focused:
+                        # Do not paint a background curve in the selected user's color.
+                        dots[row][col] = mask
+                    else:
+                        dots[row][col] |= mask
+                    color = trail if col < columns // 4 else tone
+                    if active and head - 2 <= col <= head:
+                        color = tip
+                    ink[row][col] = color
+        if samples and samples[-1] is not None:
+            end = plot_sample_y(samples[-1], h, low, high) // 4
+            tips[end] = tone
+        if focused and active:
+            # Fade down from the trace. Empty time columns stay empty on data loss.
+            for col in range(columns):
+                depth = 0
+                for row in range(h):
+                    if points[row][col] != " ":
+                        depth = 1
+                    elif depth:
+                        if not dots[row][col]:
+                            dots[row][col] = 0x42 if depth == 1 else 0x40
+                            ink[row][col] = trail if depth == 1 else grid
+                        depth += 1
+    for row in range(h):
+        # Group adjacent cells with the same color into one terminal write.
+        start = 0
+        while start < columns:
+            tone = ink[row][start]
+            end = start + 1
+            while end < columns and ink[row][end] == tone:
+                end += 1
+            if tone:
+                text = "".join(chr(0x2800 + mask) for mask in dots[row][start:end])
+            else:
+                text = "".join("┊" if col % 12 == 0 else "·" if col % 4 == 0 else " "
+                               for col in range(start, end))
+            c.put(y + row, x + start, text, tone or grid, tone not in (None, "ghost", grid))
+            start = end
+        if row in tips:
+            c.put(y + row, x + columns, "●" if tips[row] != "ghost" else "·", tips[row], True)
+
+
+def name_lines(name, columns):
+    """Fit the login without losing case or the suffix that distinguishes similar names."""
+    size = width(name)
+    if size <= columns:
+        return [name]
+    first = clip(name, columns)
+    if width(name[len(first):]) > columns:
+        tail = clip(name[-6:], columns // 2)
+        return [first, clip(name[len(first):], columns - width(tail) - 1) + "…" + tail]
+    # Prefer a break after a separator, then the closest legal break to the centre.
+    candidates = []
+    left = 0
+    for i, ch in enumerate(first, 1):
+        left += width_of(ch)
+        if size - left <= columns and width_of(name[i]):
+            candidates.append((ch not in "-_.", abs(size - left * 2), i))
+    split = min(candidates)[2] if candidates else len(first)
+    return [name[:split], name[split:]]
+
+
+def paint_name(c, y, center, room, name, metal, phase):
+    """Use the terminal's own bold glyphs. Keep motion outside the nameplate."""
+    lines = name_lines(name, room - 2)
+    span = min(room, max(14, max(map(width, lines)) + 6))
+    left = center - span // 2
+    face = metal + "_face"
+    if len(lines) == 1:
+        c.put(y, left, "▗" + "▄" * (span - 2) + "▖", face)
+    for row, text in enumerate(lines, y + 2 - len(lines)):
+        c.band(row, left, span, " " * ((span - width(text)) // 2) + text, metal + "_badge", True)
+    c.put(y + 2, left, "▝" + "▀" * (span - 2) + "▘", face)
+    wings = min((room - span) // 2 - 1, 7)
+    for i in range(wings):
+        color = metal + ("_face" if i < 2 else "_dim")
+        if phase is not None and i == int(phase * wings):
+            color = metal + "_light"
+        for x in (left - 2 - i, left + span + 1 + i):
+            c.put(y + 1, x, "▰" if i < 3 else "▪", color)
+
+
+def podium_memory(c, y, center, room, size, metal):
+    """Keep digits at full height and tighten spacing only when necessary."""
+    value, unit = size.split()
+    digits_w = sum(1 if ch == "." else 3 for ch in value)
+    required = digits_w + width(unit) + 1
+    if required > room:
+        c.band(y + 1, center - (width(size) + 2) // 2, width(size) + 2, " " + size, metal + "_badge", True)
+        return
+    spaces = min(len(value) - 1, room - required)
+    pos = center - (required + spaces) // 2
+    color = metal + "_face"
+    for i, char in enumerate(value):
+        if char == ".":
+            c.put(y + 2, pos, "▄", color)
+            pos += 1
+        else:
+            pos += paint_digits(c, y, pos, char, color)
+        if i < spaces:
+            pos += 1
+    c.put(y + 2, pos + 1, unit, metal + "_light", True)
+
+
+class UsersView:
+    def __init__(self, user="", history=None):
+        self.history = history or UserTrends()
+        self.expanded = False
+        self.name = user
+        self.query = ""
+        self.index = self.start = 0
+        self.filters = self.usage = None
+        self.samples = []
+        self.options = [""]
+        self.rows = []
+        self.inspector_host = None
+        self.targets = []
+        self.split = self.row_y = self.capacity = 0
+        self.motion_at = -math.inf
+
+    def update(self, nodes, now, idle, max_used):
+        samples = active_samples(nodes, now)
+        filters = self.query, idle, max_used
+        if (self.filters == filters and len(self.samples) == len(samples)
+                and all(h == prev and s is old for (h, s), (prev, old) in zip(samples, self.samples))):
+            return
+        key = self.rows[self.index].key if self.rows and self.filters == filters else None
+        self.filters = filters
+        self.samples = samples
+        self.nodes = {node.host: node for node in nodes}
+        previous = self.usage
+        self.usage = UserUsage(samples, self.query, idle, max_used)
+        self.history.record(samples, self.usage, now, filters)
+        if previous is None or previous.ranks != self.usage.ranks or previous.total.mib != self.usage.total.mib:
+            self.motion_at = now
+        start = self.start
+        self.choose(self.name)
+        if key:
+            for i, row in enumerate(self.rows):
+                if row.key == key:
+                    self.index, self.start = i, start
+                    break
+
+    def choose(self, name):
+        self.name = name
+        self.options = [""] + self.usage.names
+        if name and name not in self.usage.users:
+            self.options.append(name)
+        group = self.usage.users.get(name) if name else self.usage.total
+        self.rows = group.rows if group else []
+        self.start = self.index = 0
+
+    def cycle(self, delta):
+        self.choose(self.options[(self.options.index(self.name) + delta) % len(self.options)])
+        self.motion_at = time.monotonic()
+
+    def move(self, delta):
+        self.index = max(0, min(self.index + delta, len(self.rows) - 1))
+
+    def open(self, process, nodes):
+        if self.rows:
+            row = self.rows[self.index]
+            self.inspector_host = next(i for i, node in enumerate(nodes) if node.host == row.host)
+            process.inspected = row.proc
+            process.inspect_scroll = 0
+
+    def click(self, x, y):
+        for left, top, w, h, name in self.targets:
+            if left <= x < left + w and top <= y < top + h:
+                self.choose(name)
+                self.motion_at = time.monotonic()
+                return
+        offset = y - self.row_y
+        if x >= self.split and 0 <= offset < self.capacity and self.start + offset < len(self.rows):
+            self.index = self.start + offset
+            return self.rows[self.index].key
+
+    def podium(self, c, y):
+        leaders = self.usage.leaders[:3]
+        tall = c.height >= 32
+        h = (14 if c.height >= 36 else 13) if tall else 9
+        order = [1, 0, 2] if len(leaders) == 3 else range(len(leaders))
+        # Give first place the taller centre panel. Empty slots never invent a player.
+        for slot, i in enumerate(order):
+            left = c.cols * slot // len(leaders) + 1
+            right = c.cols * (slot + 1) // len(leaders) - 1
+            w = right - left
+            name = leaders[i]
+            group = self.usage.users[name]
+            selected = self.name == name
+            metal = MEDALS[i]
+            color, bright, dim = metal + "_face", metal + "_light", metal + "_dim"
+            phase = effect_phase(c.now, self.motion_at, SWEEP_SECONDS) if c.motion else None
+            top = y + (2 if tall else 1)
+            bottom = y + h - 1
+            self.targets.append((left, y, w, h, name))
+            center = left + w // 2
+            for line in range(top, bottom + 1):
+                c.band(line, left, w, "", "card")
+                c.put(line, left, "▌" if selected else "│", bright if selected else dim)
+                c.put(line, right - 1, "▐" if selected else "│", bright if selected else dim)
+            if i == 0:
+                if tall:
+                    c.put(y, center - 5, "▙   ▟▙   ▟", metal, True)
+                    c.put(y + 1, center - 5, "▐████████▌", metal, True)
+                else:
+                    c.put(y, center - 3, "▙▄▟▙▄▟", metal, True)
+                for sign in (-1, 1):
+                    for j, mark in enumerate("✦ ▰▰▪··"):
+                        pos = center + sign * (7 + j) - int(sign > 0)
+                        if left <= pos < right:
+                            c.put(top - 1, pos, mark, metal if j < 4 else "muted")
+            else:
+                wing = "▪▰▰▰" if w >= 30 else "▪▰"
+                caption = "S I L V E R" if i == 1 else "B R O N Z E"
+                crest = f"{wing}   {caption}   {wing[::-1]}"
+                c.put(top - 1, center - width(crest) // 2, crest, metal, True)
+            badge = f" {i + 1:02d} "
+            c.put(top, left, badge, metal + "_badge", True)
+            c.put(top, left + 4, "▸" if selected else " ", bright, True)
+            percent = f"{group.mib / self.usage.total.mib:.1%}" if self.usage.total.mib else "—"
+            size = group.size
+            c.put(top, right - width(percent) - 1, percent, bright, True)
+            paint_name(c, top + 1, center, w - 4, name, metal, phase)
+            podium_memory(c, top + 4, center, w - 2, size, metal)
+            if tall:
+                stats = f"{group.hosts} 台  ·  {group.cards} GPU  ·  {group.pids} 进程"
+                stats = shorten(stats, w - 2)
+                c.put(bottom - 1, center - width(stats) // 2, stats, "card_muted")
+                samples = self.history.series(name)
+                chart_y = top + 7
+                plot_trends(c, left + 2, chart_y, w - 4, bottom - chart_y - 1,
+                            [(samples, color, bright)], trend_range([samples]), "chart_grid", phase)
+            c.meter(bottom, left + 2, w - 4, group.mib / self.usage.total.mib if self.usage.total.mib else 0,
+                    color, "card_edge", sweep=phase)
+        return y + h
+
+    def chart(self, c, y):
+        names = self.usage.names
+        w = c.cols - 2
+        expanded = self.expanded
+        h = max(3, c.height // 2 - 2) if expanded else min(7, max(3, c.height // 6 - 1))
+        count = sum(point is not None for point in self.history.points)
+        title = f" 全员显存趋势  {len(names)} 人"
+        if count <= 1 and w >= 52:
+            title += "  首次采样"
+        c.band(y, 1, w, title, "panel", True)
+        x = 3 + width(title)
+        shown = names
+        if self.name in names:
+            shown = [self.name] + [n for n in names if n != self.name]
+        # The legend may scroll out of space. The plot always includes every measured user.
+        for i, name in enumerate(shown):
+            room = w - x - 5
+            if room < 7:
+                c.put(y, x, f"+{len(shown) - i}", "card_muted")
+                break
+            label = shorten("▰ " + name, min(19, room))
+            c.put(y, x, label, self.usage.tones[name], True)
+            self.targets.append((x, y, width(label), 1, name))
+            x += width(label) + 2
+        lines = []
+        for name in shown:
+            active = name == self.name or not self.name
+            tone = self.usage.tones[name] if active else "ghost"
+            lines.append((self.history.series(name), tone, "normal" if active else "muted"))
+        limits = trend_range([line[0] for line in lines])
+        phase = effect_phase(c.now, self.motion_at, SWEEP_SECONDS) if c.motion else None
+        latest = lines[0][0][-1] if self.name in names and lines[0][0] else None
+        label = f" {process_size(latest)} " if latest is not None and w >= 56 else ""
+        plot_trends(c, 14, y + 1, w - 13 - width(label), h, lines, limits, "rule", phase)
+        if label:
+            row = plot_sample_y(latest, h, *limits) // 4
+            tone = self.usage.tones[self.name]
+            c.put(y + 1 + row, w - width(label) + 1, label,
+                  tone + "_badge" if tone in MEDALS else "tag_" + tone, True)
+        ticks = 4 if h >= 11 else 2 if h >= 5 else 1
+        for tick in range(ticks + 1):
+            row = round(tick * (h - 1) / ticks)
+            value = limits[1] - row * (limits[1] - limits[0]) / (h - 1)
+            c.put(y + row + 1, 1, f"{process_size(value):>11} ┤", "muted")
+        if expanded:
+            note = f"较早   ·   最近 {count} 次采样" if w >= 52 else "较早"
+            c.put(y + h + 1, 2, note, "muted")
+            c.put(y + h + 1, w - 7, "现在  ▸", "aqua", True)
+        return y + h + 1 + int(expanded)
+
+    def user_card(self, c, x, y, w, h, name):
+        u = self.usage
+        selected = self.name == name
+        group = u.users.get(name) if name else u.total
+        tone = u.tones.get(name, "muted")
+        bg = "focus" if selected else "card"
+        fg = "focus_aqua" if selected else "card"
+        size = group.size if group else "—"
+        self.targets.append((x, y, w, h, name))
+        for line in range(h):
+            c.band(y + line, x, w, "", bg)
+            c.put(y + line, x, "▌" if selected else "│", tone, selected)
+        c.put(y, x + 1, "▸" if selected else " ", fg, True)
+        rank = u.ranks.get(name)
+        label = f"{rank:02d} " if rank else "— " if name else ""
+        c.put(y, x + 2, label, tone, True)
+        c.put(y, x + 2 + width(label), shorten(name or "全部用户", w - width(size) - width(label) - 4), bg, True)
+        c.put(y, x + w - width(size) - 1, size, fg, True)
+        if h < 2 or group is None:
+            return
+        fraction = group.mib / u.total.mib if u.total.mib and size != "—" else None
+        ratio = f"{fraction:.1%}" if fraction is not None else "—"
+        phase = effect_phase(c.now, self.motion_at, SWEEP_SECONDS) if selected else None
+        bar_color = tone + "_face" if tone in MEDALS else "card_aqua" if selected else tone
+        samples = self.history.series(name) if name else []
+        mini = min(17, (w - 11) // 2) if sum(v is not None for v in samples) > 1 else 0
+        if mini:
+            low, high = trend_range([samples])
+            line = braille_plot(samples, mini, 1, stretch=True, bottom=low, top=high)[0]
+            c.put(y + 1, x + w - 8 - mini, line, bar_color, True)
+        c.meter(y + 1, x + 3, w - 11 - mini - int(bool(mini)), fraction, bar_color,
+                "focus_muted" if selected else "card_edge", sweep=phase)
+        c.put(y + 1, x + w - 7, ratio.rjust(6), "focus_muted" if selected else "card_muted")
+        if h >= 3:
+            stats = f"{group.hosts} 台  ·  {group.cards} GPU  ·  {group.pids} 进程"
+            c.put(y + 2, x + 3, shorten(stats, w - 4), "focus_muted" if selected else "card_muted")
+
+    def selector(self, c, y, dense):
+        pos = self.options.index(self.name)
+        count = len(self.options)
+        self.split = min(38, c.cols // 3) if c.cols >= 108 and c.height >= 18 else 0
+        if self.split:
+            w = self.split - 2
+            c.band(y, 1, w, f" 显存排行   {len(self.usage.names)} 用户", "panel", True)
+            room = c.height - y - 2
+            stride = 2 if dense or room < 15 or count * 3 > room else 3
+            visible = max(1, (room + 1) // stride)
+            first = max(0, min(count - visible, pos - visible // 2))
+            for i, name in enumerate(self.options[first:first + visible]):
+                self.user_card(c, 1, y + 1 + i * stride, w, min(3, stride, room - i * stride), name)
+            return y
+        columns = max(1, min(count, c.cols // 27))
+        h = 2 if c.height >= 14 else 1
+        rows = min(math.ceil(count / columns), max(1, min(3, (c.height - y - 8) // h)))
+        visible = columns * rows
+        first = max(0, min(count - visible, pos - visible // 2))
+        for i, name in enumerate(self.options[first:first + visible]):
+            row, col = divmod(i, columns)
+            left, right = c.cols * col // columns, c.cols * (col + 1) // columns
+            self.user_card(c, left, y + row * h, right - left - 1, h, name)
+        return y + h * rows
+
+    def table(self, c, y, dense, preview):
+        left = self.split + 1
+        w = c.cols - left - 1
+        self.capacity = max(1, c.height - y - 2 - preview)
+        self.start = max(0, min(self.start, len(self.rows) - self.capacity))
+        self.start = max(self.index - self.capacity + 1, min(self.start, self.index))
+        self.row_y = y + 1
+        # Short screens keep PID and memory; the command inspector still has every field.
+        user_w = min(17, w // 6) if not self.name and w >= 51 else 0
+        host_w = min(18, w // 6) if w >= 40 else 0
+        meter_w = min(15, w // 7) if w >= 69 and not dense else 0
+        headings = [("用户", user_w), ("主机", host_w), ("GPU", 5), ("PID", 9),
+                    ("显存", 11), ("占单卡", meter_w)]
+        task_w = w - 2 - sum(size for _, size in headings)
+        c.band(y, left, w, "", "panel")
+        col = left + 2
+        for title, size in headings + [("任务", task_w)]:
+            if size:
+                c.put(y, col, shorten(title, size), "card_muted", True)
+                col += size
+        if not self.rows:
+            text = "暂无在线节点" if not self.usage.online else "暂无匹配的 GPU 进程"
+            c.put(y + 1, left, shorten(text, w), "muted")
+            return
+        previous = None
+        for n, row in enumerate(self.rows[self.start:self.start + self.capacity]):
+            i = self.start + n
+            proc, gpu = row.proc, row.gpu
+            line = self.row_y + n
+            active = i == self.index
+            same_user = previous and previous.proc.user == proc.user
+            same_host = same_user and previous.host == row.host
+            same_card = same_host and previous.proc.uuid == proc.uuid
+            following = self.rows[i + 1] if i + 1 < len(self.rows) else None
+            continues = (following and following.host == row.host and following.proc.user == proc.user
+                         and following.proc.uuid == proc.uuid)
+            branch = "├" if continues else "└"
+            tone = self.usage.tones[proc.user]
+            base = "focus" if active else "base"
+            dim = "focus_muted" if active else "muted"
+            accent = "focus_aqua" if active else tone
+            if active:
+                c.band(line, left, w, "", base)
+            c.put(line, left, "▸" if active else "│" if same_user else "▌", accent, True)
+            x = left + 2
+            for text, size, color in [
+                ("" if same_user else proc.user, user_w, accent),
+                ("" if same_host else row.host, host_w, base),
+                (branch if same_card else row.device, 5, dim if same_card else accent),
+                (str(proc.pid), 9, dim),
+                (process_size(proc.memory), 11, base),
+            ]:
+                if size:
+                    c.put(line, x, shorten(text, size - 1), color, color == accent)
+                    x += size
+            if meter_w:
+                ratio = process_usage(proc, gpu)
+                if ratio is not None:
+                    c.meter(line, x, meter_w - 2, ratio, accent, dim if active else "rule")
+                    phase = c.sweep(self.nodes[row.host], process_identity(proc))
+                    if phase is not None and ratio > 0:
+                        tip = round(phase * max(0, round(min(1, ratio) * (meter_w - 2)) - 1))
+                        c.put(line, x + tip, "▰", "flash_base", True)
+                else:
+                    c.put(line, x, "—", dim)
+                x += meter_w
+            task = task_command(proc.command)[0]
+            c.put(line, x, shorten(task, task_w), base, active)
+            previous = row
+
+    def render(self, c, nodes, idle, max_used, dense, demo):
+        self.update(nodes, c.now, idle, max_used)
+        self.targets.clear()
+        u = self.usage
+        c.strip(0, "  ▂▄▆ gputop    用户视图", "brand")
+        if c.cols >= 64:
+            c.put(0, 27, "▰▰▰  显存排行榜", "gold_face", True)
+        c.put(0, 2, "▂▄▆", "brand_aqua", True)
+        scope = ("仅空闲  " if idle else "") + (f"/ {self.query}  " if self.query else "")
+        tag = f"在线 {u.online}/{len(nodes)}" + ("   DEMO" if demo else "")
+        start = 44 if c.cols >= 64 else 27
+        room = c.cols - width(tag) - start - 2
+        if room >= 0:
+            c.put(0, start, shorten(scope, room), "brand_aqua")
+            c.put(0, c.cols - width(tag) - 2, tag, "brand_muted")
+        summary = f"进程显存 {u.total.size}   {len(u.names)} 用户   {u.total.pids} 进程"
+        if u.total.pids != len(u.total.rows):
+            summary += f"   {len(u.total.rows)} 条占用"
+        notice = u.notice()
+        room = c.cols - 3
+        if notice:
+            if width(notice) + 26 > c.cols:
+                notice = "数据不全"
+            x = c.cols - width(notice) - 2
+            c.put(1, x, notice, "warn")
+            room = x - 3
+        c.put(1, 2, shorten(summary, room), "aqua", True)
+        y = 2
+        if u.leaders and not self.expanded and not dense and c.height >= 22 and c.cols >= 76:
+            y = self.podium(c, y)
+        if u.names and c.height >= 17 and (self.expanded or not dense):
+            y = self.chart(c, y)
+        y = self.selector(c, y, dense)
+        preview = 4 if c.height - y >= 17 and not dense else 2 if c.height - y >= 10 else 0
+        self.table(c, y, dense, preview)
+        if self.rows and preview:
+            row = self.rows[self.index]
+            y = c.height - 1 - preview
+            left = self.split + 1
+            w = c.cols - left - 1
+            label = f" {row.proc.user}  /  {row.host}  /  GPU {row.device}  ·  PID {row.proc.pid}"
+            c.band(y, left, w, label, "focus_aqua", True)
+            parts = command_lines(row.proc.command, w - 3)
+            for i, line in enumerate(parts[:preview - 1]):
+                command_line(c, y + i + 1, left + 1, line, "normal", "aqua")
+        pos = f"{self.index + 1}/{len(self.rows)}" if self.rows else ""
+        toggle = "t 收起" if self.expanded else "t 大图"
+        Dashboard.footer(c, f"←→ 用户  1–9 名次  {toggle}  ↑↓ 进程  Enter 命令  0 全部  / 搜索  v 紧凑  q 返回", pos)
+        return self.capacity
+
+
 class Dashboard:
     def __init__(self, monitor, args):
         self.monitor = monitor
@@ -1757,7 +2518,9 @@ class Dashboard:
         self.user = args.user or ""
         self.max_used = args.max_used
         self.selected = 0
-        self.view = "overview"
+        self.before_users = "overview"
+        self.view = "users" if getattr(args, "users", False) else "overview"
+        self.users = UsersView(self.user, UserTrends(getattr(monitor, "interval", 5)))
         self.scroll = 0
         self.process = ProcessView()
         self.detail_cards = None
@@ -1783,6 +2546,12 @@ class Dashboard:
         self.hud_sample_at = 0
         self.hud_changes = set()
         if self.demo:
+            now = time.monotonic()
+            for step in range(HISTORY_SIZE, 0, -1):
+                samples = [(node.host, demo_snapshot(node.host, i, now - step) if node.live else None)
+                           for i, node in enumerate(self.nodes)]
+                self.users.history.record(samples, UserUsage(samples, idle=self.idle, max_used=self.max_used),
+                                          now - (step - 1) * self.monitor.interval, ("", self.idle, self.max_used))
             histories = [list(samples) for node in self.nodes if node.live for samples in node.history.values()]
             for point in zip(*histories):
                 known = [value for value in point if value is not None]
@@ -1790,8 +2559,14 @@ class Dashboard:
             self.history_due = time.monotonic() + self.monitor.interval
 
     @property
+    def node_index(self):
+        if self.view == "users" and self.process.inspected:
+            return self.users.inspector_host
+        return self.selected
+
+    @property
     def node(self):
-        return self.nodes[self.selected]
+        return self.nodes[self.node_index]
 
     def overview(self):
         groups = []
@@ -1820,6 +2595,22 @@ class Dashboard:
         code, x, y = report
         x, y = x - 1, y - 1
         button = code & ~28
+        if self.view == "users":
+            if button in (64, 65, 66, 67):
+                step = -1 if button in (64, 66) else 1
+                if button >= 66 or code & 4 or x < self.users.split or y < self.users.row_y - 1:
+                    self.users.cycle(step)
+                else:
+                    self.users.move(3 * step)
+            elif button == 0:
+                token = self.users.click(x, y)
+                now = time.monotonic()
+                if token and self.last_click and self.last_click[0] == token and now - self.last_click[1] < .35:
+                    self.users.open(self.process, self.nodes)
+                    self.last_click = None
+                else:
+                    self.last_click = (token, now) if token else None
+            return
         if button in (64, 65, 66, 67):
             step = -1 if button in (64, 66) else 1
             if code & 4 or button in (66, 67):
@@ -1858,6 +2649,8 @@ class Dashboard:
             self.scroll = max(0, self.scroll + delta)
         elif self.process.inspected:
             self.process.inspect_scroll = max(0, self.process.inspect_scroll + delta)
+        elif self.view == "users":
+            self.users.move(delta)
         elif self.gpu_focus:
             self.gpu_scroll = max(0, self.gpu_scroll + delta * self.gpu_stride)
         else:
@@ -1871,14 +2664,20 @@ class Dashboard:
             return False
         if self.edit is not None:
             if key in ("\n", "\r", curses.KEY_ENTER):
-                if self.edit_search:
+                if self.view == "users":
+                    if self.edit_search:
+                        self.users.query = self.edit.strip()
+                    else:
+                        self.users.choose(self.edit.strip())
+                elif self.edit_search:
                     self.process.query = self.edit.strip()
                 else:
                     self.user = self.edit.strip()
                     self.scroll = 0
                     self.focus_into_view = True
                 self.edit = None
-                self.process.horizontal = 0
+                if self.view != "users":
+                    self.process.horizontal = 0
             elif key == "\x1b":
                 self.edit = None
             elif key in ("\x08", "\x7f", curses.KEY_BACKSPACE):
@@ -1895,6 +2694,8 @@ class Dashboard:
         if self.process.inspected:
             self.handle_inspector(key)
             return True
+        if self.view == "users":
+            self.users.update(self.nodes, time.monotonic(), self.idle, self.max_used)
         if isinstance(key, tuple):
             self.mouse_event(key)
             return True
@@ -1908,7 +2709,7 @@ class Dashboard:
             self.focus_into_view = True
         elif key in ("u", "U"):
             self.edit_search = False
-            self.edit = self.user
+            self.edit = self.users.name if self.view == "users" else self.user
         elif key in ("i", "I"):
             self.idle = not self.idle
             self.scroll = 0
@@ -1917,6 +2718,43 @@ class Dashboard:
             self.move_scroll(self.page_size)
         elif key in (curses.KEY_PPAGE, "b"):
             self.move_scroll(-self.page_size)
+        elif key in ("a", "A") and self.view != "users":
+            self.before_users = self.view
+            self.view = "users"
+            self.users = UsersView(self.user, self.users.history)
+            self.users.motion_at = time.monotonic()
+            self.last_click = None
+        elif self.view == "users":
+            if key in ("a", "A", "q", "Q", "\x1b", "\x08", "\x7f", curses.KEY_BACKSPACE):
+                self.view = self.before_users
+                self.last_click = None
+            elif key in (curses.KEY_LEFT, curses.KEY_BTAB, "h"):
+                self.users.cycle(-1)
+            elif key in (curses.KEY_RIGHT, "\t", "l"):
+                self.users.cycle(1)
+            elif key in (curses.KEY_UP, "k"):
+                self.users.move(-1)
+            elif key in (curses.KEY_DOWN, "j"):
+                self.users.move(1)
+            elif key in (curses.KEY_HOME, "g"):
+                self.users.move(-10**9)
+            elif key in (curses.KEY_END, "G"):
+                self.users.move(10**9)
+            elif key == "0":
+                self.users.choose("")
+            elif key in ("t", "T"):
+                self.users.expanded = not self.users.expanded
+                self.users.motion_at = time.monotonic()
+            elif isinstance(key, str) and len(key) == 1 and key in DIGIT_KEYS:
+                rank = int(key)
+                if rank <= len(self.users.usage.leaders):
+                    self.users.choose(self.users.usage.leaders[rank - 1])
+                    self.users.motion_at = time.monotonic()
+            elif key == "/":
+                self.edit_search = True
+                self.edit = self.users.query
+            elif key in ("\n", "\r", curses.KEY_ENTER):
+                self.users.open(self.process, self.nodes)
         elif self.view == "overview":
             if key in ("q", "Q"):
                 return False
@@ -2017,10 +2855,13 @@ class Dashboard:
             visible = [idx for idx, _ in groups]
             if self.selected not in visible:
                 self.select(min(visible, key=lambda idx: abs(idx - self.selected)))
-        self.render_header(canvas, now)
+        if self.view != "users" or self.process.inspected:
+            self.render_header(canvas, now)
         if self.process.inspected:
             self.page_size, progress = self.process.render_inspector(canvas, self.node)
             self.footer(canvas, "Esc 返回  ↑↓ 滚动  PgUp/PgDn 翻页", progress)
+        elif self.view == "users":
+            self.page_size = self.users.render(canvas, self.nodes, self.idle, self.max_used, self.dense, self.demo)
         elif self.view == "overview":
             self.render_overview(canvas, now, groups)
         else:
@@ -2032,7 +2873,8 @@ class Dashboard:
             label = "搜索" if self.edit_search else "用户"
             hint = "Enter 确认  Esc 取消"
             if self.edit_search and not self.edit and canvas.cols >= 76:
-                hint = "任务、用户、PID 或 gpu:0  ·  " + hint
+                fields = "任务、用户、PID、host:主机 或 gpu:0" if self.view == "users" else "任务、用户、PID 或 gpu:0"
+                hint = fields + "  ·  " + hint
             canvas.strip(canvas.height - 1, f"  {label} > {input_text}▏  {hint}", "focus")
         canvas.screen.refresh()
 
@@ -2044,13 +2886,13 @@ class Dashboard:
 
         node = self.node
         proc = self.process.inspected
-        location = self.selected, self.view, self.gpu_focus, proc.pid if proc else None
+        location = self.node_index, self.view, self.gpu_focus, proc.pid if proc else None
         if canvas.motion and self.header_location is not None and location != self.header_location:
             self.nav_at = now
         self.header_location = location
         badge_width = min(22, max(7, (canvas.cols - 30) // 2))
-        badge_tone = "tag_" + server_accent(self.selected)
-        badge = pad(f"▎{self.selected + 1:02d} {node.host}", badge_width)
+        badge_tone = "tag_" + server_accent(self.node_index)
+        badge = pad(f"▎{self.node_index + 1:02d} {node.host}", badge_width)
         canvas.put(0, 14, badge, badge_tone, True)
 
         status, _ = node.status
@@ -2078,7 +2920,8 @@ class Dashboard:
             canvas.put(0, canvas.cols - len(suffix) - 1, suffix, "brand_muted")
 
         if proc:
-            full_path = f"集群 › 节点 › 进程详情 › PID {proc.pid}"
+            origin = "用户" if self.view == "users" else "节点"
+            full_path = f"集群 › {origin} › 进程详情 › PID {proc.pid}"
             short_path, tiny_path = "进程详情", "进程"
         elif self.view == "overview":
             full_path = short_path = "集群总览"
@@ -2108,6 +2951,7 @@ class Dashboard:
 
     def track_load(self, now):
         if now >= self.history_due and any(node.current or node.error for node in self.nodes):
+            self.users.update(self.nodes, now, self.idle, self.max_used)
             load = average_load(live_gpus(self.nodes))
             self.cluster_history.append(load)
             newest = max((node.successful_at for node in self.nodes if node.fresh_at(now)), default=0)
@@ -2277,7 +3121,7 @@ class Dashboard:
             self.host_rows[y] = index
 
         progress = f"{self.scroll + 1}–{self.scroll + len(page)}/{len(rows)}" if page else ""
-        self.footer(canvas, "Enter 详情  v 布局  i 空闲  u 用户  r 刷新  ? 帮助  q 退出", progress)
+        self.footer(canvas, "Enter 详情  a 用户视图  v 布局  i 空闲  u 筛选  r 刷新  ? 帮助  q 退出", progress)
 
     def render_card_line(self, canvas, y, node, batch, line, *, inset=1, detailed=False):
         cards_per_row = len(batch)
@@ -2327,6 +3171,8 @@ class Dashboard:
         if not node.fresh_at(now):
             return f"{age(now - node.successful_at)}前"
         parts = [f"{len(node.current.gpus)} GPU", f"{node.latency:.0f}ms"]
+        if node.current.gpu_warning:
+            parts.insert(0, node.current.gpu_warning)
         details = "  ·  ".join(parts)
         return details + (f"  ·  进程数据不完整" if node.current.warning else "")
 
@@ -2578,7 +3424,7 @@ class Dashboard:
         query = self.edit if self.edit is not None and self.edit_search else self.process.query
         self.page_size, progress = self.process.render(canvas, next_y, node, self.user, query)
         toggle = ("p 紧凑遥测  " if self.full_gpu_cards else "p GPU 卡片  ") if canvas.height >= 22 else ""
-        self.footer(canvas, f"↑↓ 选中  Enter 展开  / 搜索  s 排序  {toggle}q 返回", progress)
+        self.footer(canvas, f"↑↓ 选中  Enter 展开  a 用户视图  / 搜索  s 排序  {toggle}q 返回", progress)
 
     def render_device_panel(self, canvas, cards, y):
         node = self.node
@@ -2626,6 +3472,9 @@ class Dashboard:
         lines = [
             "总览    ↑↓ 选节点 · Enter / 双击进入",
             "详情    ←→ / Tab 换节点 · q / Esc 返回",
+            "用户    a 进入或返回 · ←→ 切换用户 · 0 全部 · / 搜索支持 host:主机",
+            "排行    1–9 选择名次 · t 放大全员显存曲线 · v 紧凑布局",
+            "占比    按已知进程显存计算 · + 表示部分未知 · — 表示无读数",
             "布局    v 切换卡片和紧凑列表",
             "进程    ↑↓ 选中 · Enter / 双击看完整命令 · p 切换 GPU 概况",
             "搜索    / 按命令、用户或 PID · 支持 gpu:0 和 user:用户名",
@@ -2678,9 +3527,11 @@ class Dashboard:
                 effects = ()
                 size = screen.getmaxyx()
                 if self.motion:
-                    relevant = self.nodes if self.view == "overview" else (self.node,)
+                    relevant = self.nodes if self.view != "detail" else (self.node,)
                     effects = tuple(node.effect_tick(now) for node in relevant)
                     effects += (effect_tick(now, self.nav_at, NAV_SECONDS),)
+                    if self.view == "users":
+                        effects += (effect_tick(now, self.users.motion_at, SWEEP_SECONDS),)
                     if self.view == "overview" and not self.dense and size[0] >= 18 and size[1] >= 90:
                         effects += (effect_tick(now, self.chart_echo_at, ECHO_SECONDS),)
                 freshness = tuple(node.fresh_at(now) for node in self.nodes)
@@ -2707,6 +3558,8 @@ def paint(text, tone, enabled=True):
 
 
 def print_nodes(monitor, args):
+    if getattr(args, "users", False):
+        return print_users(monitor, args)
     nodes = monitor.nodes
     gpus = live_gpus(nodes)
     idle_count = sum(gpu.idle(args.max_used) for gpu in gpus)
@@ -2726,6 +3579,8 @@ def print_nodes(monitor, args):
         error = f" · {node.error}" if node.error else ""
         print(f"\n{node.host}   {paint(status, tone, args.color)}  {node.latency:.0f}ms{error}")
         if node.current:
+            if node.current.gpu_warning:
+                print(paint(f"  {node.current.gpu_warning}", "warn", args.color))
             telemetry = node.current.telemetry
             if telemetry.cpu is not None or telemetry.ram_total or telemetry.load_1m is not None:
                 load = f"  负载(1m) {telemetry.load_1m:.2f}" if telemetry.load_1m is not None else ""
@@ -2778,6 +3633,7 @@ def main(argv=None):
     parser.add_argument("-w", "--interval", type=valid_number, default=5.0, help="刷新间隔（秒，默认 5）")
     parser.add_argument("-t", "--timeout", type=valid_number, default=6.0, help="单次 SSH/GPU 探测超时（秒，默认 6）")
     parser.add_argument("-j", "--jobs", type=job_count, default=8, help="最大并发 SSH 探测数（默认 8）")
+    parser.add_argument("-U", "--users", action="store_true", help="按用户汇总跨主机显存和 GPU 进程")
     parser.add_argument("-u", "--user", help="按 Linux 用户名筛选")
     parser.add_argument("-m", "--max-used", type=lambda value: valid_number(value, True),
                         help="为空闲筛选额外指定已用显存上限（GiB）")

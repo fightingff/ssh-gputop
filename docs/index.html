@@ -1,0 +1,91 @@
+<!doctype html>
+<html lang="zh-Hans">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="theme-color" content="#070a10" />
+    <meta name="description" content="SSH gputop · 旋转 3D 集群，点选 GPU，查看负载趋势和进程显存。" />
+    <title>gputop · 算力之城</title>
+    <link rel="stylesheet" href="studio.css" />
+    <script defer src="city.js"></script>
+    <script defer src="studio.js"></script>
+  </head>
+  <body>
+    <header>
+      <div class="brand">
+        <svg viewBox="0 0 36 36" aria-hidden="true" fill="none" stroke="#89f5c7" stroke-width="2.2">
+          <path d="M18 2 33 10 18 18 3 10Z" fill="#6ef7b841" />
+          <path d="m3 17 15 8 15-8M3 24l15 8 15-8M18 18v14" />
+        </svg>
+        <b>gputop</b><span>算力之城</span>
+      </div>
+      <div class="head-tools">
+        <a id="project" href="https://github.com/fightingff/ssh-gputop" rel="noreferrer" hidden>GitHub ↗</a>
+        <span id="connection" role="status">准备中</span>
+        <time id="clock"></time>
+        <button id="pause" title="冻结当前读数" aria-label="冻结当前读数" aria-pressed="false">
+          <svg viewBox="0 0 24 24"><path d="M8 5v14M16 5v14" stroke-width="3" /></svg>
+        </button>
+        <button id="full" title="全屏" aria-label="全屏">
+          <svg viewBox="0 0 24 24"><path d="M3 9V3h6m6 0h6v6m0 6v6h-6m-6 0H3v-6" /></svg>
+        </button>
+      </div>
+    </header>
+    <section class="metrics" aria-label="集群统计">
+      <div><span>在线节点</span><strong id="available"></strong></div>
+      <div class="green"><span>空闲显卡</span><strong id="idle-count"></strong></div>
+      <div><span>平均负载</span><strong id="mean"></strong></div>
+      <div><span>可用显存</span><strong id="free"></strong></div>
+      <div><span>实时功耗</span><strong id="power"></strong></div>
+      <div><span>活跃用户</span><strong id="people"></strong></div>
+    </section>
+    <main>
+      <div class="panorama">
+        <section class="scene" aria-label="集群全景">
+          <canvas id="city" aria-label="旋转城市，点击大楼选择显卡"></canvas>
+          <div class="map-top">
+            <div class="toggle" id="metrics">
+              <button data-metric="util" aria-pressed="true">负载</button
+              ><button data-metric="memory">显存</button><button data-metric="temp">温度</button>
+            </div>
+            <div class="actions">
+              <button id="only-idle" aria-pressed="false"><i></i>只看空闲</button>
+              <button id="motion" aria-label="切换动效" title="切换动效" aria-pressed="true">
+                <svg viewBox="0 0 24 24"><path d="M2 12h4l3-8 6 16 3-8h4" /></svg>
+              </button>
+              <button id="reset" title="复位视角和筛选" aria-label="复位视角和筛选">
+                <svg viewBox="0 0 24 24"><path d="M4 10a8 8 0 1 1 1 7M4 4v6h6" /></svg>
+              </button>
+            </div>
+          </div>
+          <output id="empty" hidden></output>
+          <div class="map-foot">
+            <div class="legend">
+              <span>空闲</span><span>低载</span><span>在用</span><span>高负载</span><span>高温</span>
+            </div>
+            <button id="replay" title="回放最近 36 次负载">▷　负载回放</button>
+          </div>
+          <div id="tape" hidden>
+            <button id="run-tape" aria-label="播放负载历史">播放</button>
+            <input id="frame" type="range" aria-label="负载采样" min="0" max="35" value="0" />
+            <output id="offset"></output>
+            <button id="end-tape">退出回放</button>
+          </div>
+        </section>
+        <nav id="hosts" aria-label="选择节点"></nav>
+      </div>
+      <aside>
+        <div class="tabs" role="group" aria-label="遥测视图">
+          <button data-tab="gpu" aria-pressed="true">显卡</button>
+          <button data-tab="list">全景热图</button>
+          <button data-tab="users">用户排行</button>
+        </div>
+        <div id="panel" tabindex="0"></div>
+      </aside>
+    </main>
+    <footer>
+      <span>SSH GPUTOP <b>3.0</b></span
+      ><span id="info"></span>
+    </footer>
+  </body>
+</html>

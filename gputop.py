@@ -2,7 +2,7 @@
 """Terminal dashboard for NVIDIA GPUs on SSH hosts. Python 3.9+, OpenSSH."""
 import argparse
 from bisect import bisect_right
-from functools import lru_cache
+from functools import cached_property, lru_cache
 import asyncio
 import csv
 import curses
@@ -22,7 +22,7 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Optional
 
-VERSION = "2.10.1"
+VERSION = "3.0.0"
 TARGET_PATTERNS = ("gpu*", "cuda*", "nvidia*", "4090*", "5090*")
 EXCLUDED_HOSTS = {"github.com", "gitlab.com", "gitee.com", "bitbucket.org",
                   "ssh.github.com"}
@@ -589,7 +589,12 @@ class HostState:
     failures: int = 0
     history: dict = field(default_factory=dict)
     cpu_history: deque = field(default_factory=lambda: deque(maxlen=HISTORY_SIZE))
-    refresh: asyncio.Event = field(default_factory=asyncio.Event, repr=False)
+
+    # Read-only snapshots may be created with no running loop. In Python 3.9
+    # Event binds to its loop at construction, so create it on first use.
+    @cached_property
+    def refresh(self):
+        return asyncio.Event()
 
     def fresh_at(self, now):
         return self.current is not None and not self.error and now < self.stale_at
@@ -2809,6 +2814,361 @@ class UsersView:
         return self.capacity
 
 
+# The matrix is indexed by each host's own probe attempts. Matching columns
+# are equally old in samples, not necessarily simultaneous across SSH hosts.
+RADAR_INK = ("good", "teal", "aqua", "blue", "violet", "rose", "warn", "bad")
+
+
+def radar_state(node, gpu, now, max_used):
+    if not node.fresh_at(now):
+        return ("缓存" if node.error else "过期"), "muted"
+    if gpu.util is None or gpu.memory_ratio is None:
+        return "缺测", "warn"
+    return GPU_AVAILABILITY.get(gpu.availability(max_used), ("占用", "violet"))
+
+
+def radar_samples(node, gpu):
+    readings = node.history.get(gpu.uuid)
+    return list(readings)[-HISTORY_SIZE:] if readings else [gpu.util]
+
+
+@lru_cache(maxsize=12)
+def radar_grid(rows):
+    """Polar coordinates on a 2×4 subcell lattice, shared by all sweep frames."""
+    cells = defaultdict(list)
+    radius = 2 * rows - .5
+    for y in range(4 * rows):
+        for x in range(4 * rows):
+            u, v = (x - radius) / radius, (y - radius) / radius
+            distance = math.hypot(u, v)
+            if distance > 1.02:
+                continue
+            angle = (math.atan2(u, -v) / math.tau) % 1
+            ring = abs(distance * 3 - round(distance * 3)) < 1.65 / radius
+            if ring or (x + y) % 4 == 0:
+                cells[y // 4, x // 2].append((BRAILLE_MASKS[y % 4][x % 2], angle, ring))
+    return tuple((y, x, dots) for (y, x), dots in cells.items())
+
+
+def radar_scope(c, x, y, h, dots, selected, phase):
+    # GPU order determines angle. Radius encodes current utilization only.
+    for dy, dx, points in radar_grid(h):
+        mask = 0
+        tone = "chart_grid"
+        for bit, angle, ring in points:
+            behind = (phase - angle) % 1 if phase is not None else 1
+            if ring or behind < .12:
+                mask |= bit
+                if behind < .025:
+                    tone = "rail_aqua_tip"
+                elif behind < .12 and tone == "chart_grid":
+                    tone = "card_plot_mid" if ring else "card_plot_low"
+        if mask:
+            c.put(y + dy, x + dx, chr(0x2800 | mask), tone)
+    # A dense radar may overlap. Always draw the selected point last.
+    picked = None
+    for i, (index, util, tone) in enumerate(dots):
+        angle = math.tau * i / len(dots)
+        radius = .22 + .76 * min(1, max(0, util / 100))
+        col = round((h - .5) * (1 + math.sin(angle) * radius))
+        row = round((h - 1) / 2 * (1 - math.cos(angle) * radius))
+        if index == selected:
+            picked = y + row, x + col
+        else:
+            c.put(y + row, x + col, "●", tone, True)
+    if picked:
+        c.put(*picked, "◎", "flash_focus", True)
+
+
+class RadarView:
+    def __init__(self, nodes):
+        self.nodes = nodes
+        self.rows = []
+        self.index = self.offset = self.start = 0
+        self.targets = {}
+        self.spans = {}
+
+    @property
+    def selected(self):
+        return self.rows[self.index] if self.rows else None
+
+    def update(self, idle, user, max_used, now, host=None):
+        previous = self.selected
+        self.rows = []
+        for i, node in enumerate(self.nodes):
+            live = node.fresh_at(now)
+            if (idle or user) and not live:
+                continue
+            cards = sorted(node.current.gpus, key=lambda gpu: gpu.index) if node.current else []
+            for gpu in cards:
+                if (not idle or gpu.idle(max_used)) and (not user or user in node.current.owners.get(gpu.uuid, {})):
+                    self.rows.append((i, gpu))
+            # Include an explicit failure row even if other GPUs are healthy.
+            if not (idle or user) and (not cards or node.current.gpu_warning):
+                self.rows.append((i, None))
+        if host is not None:
+            self.index = next((k for k, (i, _) in enumerate(self.rows) if i == host), 0)
+        else:
+            fallback = min(self.index, max(0, len(self.rows) - 1))
+            self.index = next((k for k, (i, g) in enumerate(self.rows)
+                               if previous and previous[0] == i
+                               and (g.uuid if g else None) == (previous[1].uuid if previous[1] else None)), fallback)
+
+    def move(self, delta):
+        self.index = max(0, min(len(self.rows) - 1, self.index + delta))
+
+    def seek(self, delta):
+        self.offset = min(HISTORY_SIZE - 1, max(0, self.offset + delta))
+
+    def click(self, x, y):
+        if y not in self.targets or self.targets[y] >= len(self.rows):
+            return None
+        self.index = self.targets[y]
+        if x in self.spans:
+            self.offset = self.spans[x]
+        i, gpu = self.selected
+        return "radar", i, gpu.uuid if gpu else None
+
+    @staticmethod
+    def notice(node):
+        if node.error:
+            return "连接失败  " + node.error
+        if node.current and node.current.gpu_warning:
+            return node.current.gpu_warning
+        return "未读到 GPU" if node.current else "等待首次采样"
+
+    def summary(self, c, max_used, demo, filters):
+        live = [node for node in self.nodes if node.fresh_at(c.now)]
+        gpus = [g for n in live for g in n.current.gpus]
+        partial = len(live) < len(self.nodes) or any(n.current.gpu_warning for n in live)
+        unread = sum(g.util is None or g.memory_ratio is None for g in gpus)
+        label = "集群雷达"
+        if c.cols >= 55:
+            label = "▂▄▆ gputop  /  " + label + "   WATERFALL"
+        tag = f"在线 {len(live)}/{len(self.nodes)}" + ("  DEMO" if demo else "")
+        right = c.cols - width(tag) - 1
+        c.strip(0, "", "brand")
+        c.put(0, 1, shorten(label, right - 2), "brand_aqua", True)
+        c.put(0, right, tag, "brand_muted", True)
+        if c.cols >= 96:
+            legend = (right + width(label) - 24) // 2
+            c.put(0, legend, "0%", "brand_muted")
+            for k, color in enumerate(RADAR_INK):
+                c.put(0, legend + 3 + 2 * k, "▁▂▃▄▅▆▇█"[k] * 2, color, True)
+            c.put(0, legend + 20, "100%", "brand_muted")
+        idle = sum(g.idle(max_used) for g in gpus)
+        capacity = memory_totals(gpus)
+        c.strip(1, "", "panel")
+        if c.cols < 57:
+            c.put(1, 1, f"空闲 {idle}/{len(gpus)}  显存 {capacity}", "card_good", True)
+        else:
+            text = f"可读 {len(gpus)} 卡    空闲 {idle}    负载 {percent(average_load(gpus))}    显存 {capacity}"
+            c.put(1, 1, text, "card", True)
+            c.put(1, 1 + width(text.split("空闲")[0]), f"空闲 {idle}", "card_good", True)
+            warning = " · ".join(filter(None, ("部分节点或卡缺测" if partial else "", f"缺项 {unread}" if unread else "")))
+            remaining = c.cols - width(text) - 5
+            if remaining >= 4:
+                c.put(1, width(text) + 4, shorten(warning, remaining), "card_warn")
+            known = [g for g in gpus if g.memory_ratio is not None]
+            if known and remaining > width(warning) + 32:
+                total = sum(g.total for g in known)
+                used = sum(g.used for g in known)
+                x = width(text) + width(warning) + 7
+                c.meter(1, x, c.cols - x - 15, used / total, "card_violet", "card_edge")
+                c.put(1, c.cols - 13, f"余 {(total-used)/1024:.1f}G", "card_violet", True)
+        if filters:
+            c.strip(2, " " + filters + "   ·   统计为全群", "focus_aqua")
+            return 3
+        return 2
+
+    def focus(self, c, y, h, max_used):
+        i, gpu = self.selected
+        node = self.nodes[i]
+        x = 0
+        if h >= 10 and c.cols >= 100:
+            dots = [(k, g.util, "card_good" if g.idle(max_used) else "card_violet" if g.util >= 70 else "card_aqua")
+                    for k, (idx, g) in enumerate(self.rows)
+                    if g and g.util is not None and self.nodes[idx].fresh_at(c.now)]
+            span = 2 * (h - 2)
+            c.box(y, 0, span + 6, h, "card_edge")
+            c.put(y, 2, " 负载向外 ", "aqua", True)
+            phase = None if not c.motion or not dots else (c.now / 6) % 1
+            radar_scope(c, 3, y + 1, h - 2, dots, self.index, phase)
+            x = span + 7
+        room = c.cols - x
+        c.box(y, x, room, h, "card_edge")
+        if not gpu:
+            c.put(y, x + 2, shorten(f" {node.host} ", room - 4), "warn", True)
+            c.put(y + h // 2, x + 3, shorten(self.notice(node), room - 6), "card_warn")
+            return
+        state, tone = radar_state(node, gpu, c.now, max_used)
+        live = node.fresh_at(c.now)
+        samples = radar_samples(node, gpu)
+        values = [None] * (HISTORY_SIZE - len(samples)) + samples
+        reading = values[-1 - self.offset]
+        measured = [s for s in samples if s is not None]
+        position = f"前 {self.offset} 次" if self.offset else ("最新" if live else "历史")
+        tag = f" {position} {percent(reading)} "
+        c.put(y, x + 2, shorten(f" {node.host}   GPU {gpu.index:02d}   {gpu.name} ", room - width(tag) - 7),
+              server_accent(i), True)
+        c.put(y, c.cols - width(tag) - 2, tag, "focus_aqua", True)
+        side = 27 if h >= 9 and room >= 84 else 0
+        chart_w, chart_h = room - 10 - side, h - 3
+        color = "muted" if not live else "good" if state == "空闲" else "aqua"
+        phase = c.sweep(node, (gpu.uuid, "util")) if live else None
+        plot_trends(c, x + 7, y + 1, chart_w, chart_h, [(values, color, "silver_glint")], (0, 100), "chart_grid", phase)
+        c.put(y + 1, x + 2, "100%", "card_muted")
+        c.put(y + chart_h, x + 2, "  0%", "card_muted")
+        if self.offset:
+            cursor = round((HISTORY_SIZE - 1 - self.offset) * (2 * (chart_w - 1) - 1) / (HISTORY_SIZE - 1)) // 2
+            point = plot_sample_y(reading, chart_h, 0, 100) // 4 if reading is not None else -1
+            for k in range(chart_h):
+                c.put(y + 1 + k, x + 7 + cursor, "●" if k == point else "┊",
+                      "flash_focus" if k == point else "card_violet", True)
+        if measured:
+            stats = f"均值 {percent(sum(measured)/len(measured))}   峰值 {percent(max(measured))}"
+        else:
+            stats = "无负载读数"
+        stats += f"   有效 {len(measured)}/{len(samples)}"
+        c.put(y + h - 2, x + 3, shorten(stats, room - side - 5), "card_muted")
+        if side:
+            left = c.cols - side
+            for k in range(1, h - 1):
+                c.put(y + k, left - 1, "│", "card_edge")
+            c.put(y + 1, left + 2, f"{state}  {'实时负载' if live else '数据不可用'}", "card_" + tone, True)
+            if live and gpu.util is not None:
+                n = paint_digits(c, y + 2, left + 2, str(round(min(gpu.util, 100))), "card_aqua")
+                c.put(y + 4, left + 3 + n, "%", "card_aqua", True)
+            else:
+                c.put(y + 3, left + 2, "—", "card_muted")
+            c.put(y + 5, left + 2, shorten("显存 " + (memory(gpu) if live else "—"), side - 4), "card_violet")
+            owner = node.current.owner_summary(gpu.uuid) if live else ""
+            if live and node.current.warning:
+                owner = "进程缺测  " + owner
+            c.put(y + 6, left + 2, shorten(owner or "—", side - 4), "card_muted")
+            if live and h >= 11:
+                c.meter(y + 7, left + 2, side - 5, gpu.memory_ratio, "card_violet", "card_edge")
+                temp = "—" if gpu.temp is None else f"{gpu.temp:g}°C"
+                power = "—" if gpu.power is None else f"{gpu.power:g}W"
+                c.put(y + 8, left + 2, shorten(f"{temp}   {power}", side - 4), "card")
+                if h >= 13:
+                    c.put(y + 10, left + 2, f"CPU {percent(node.current.telemetry.cpu)}", "telemetry_cpu")
+                    c.meter(y + 11, left + 2, side - 5, None if node.current.telemetry.cpu is None else
+                            node.current.telemetry.cpu / 100, "telemetry_cpu", "card_edge")
+
+    def waterfall(self, c, y, max_used):
+        host_w = min(20, max(6, c.cols // 8))
+        # Leave enough space for the complete waveform before adding metrics.
+        track = host_w + 18
+        extras = [("显存", 7, 74), ("温度", 7, 88), ("显存占用", 16, 106), ("进程归属", 22, 138)]
+        fields = [(name, n) for name, n, threshold in extras if c.cols >= threshold]
+        span = c.cols - track - sum(n for _, n in fields) - 1
+        length = min(HISTORY_SIZE, span)
+        first = max(0, min(HISTORY_SIZE - length, self.offset - length // 2))
+        self.spans = {track + col: first + length - 1 - col * length // span for col in range(span)}
+        cursor = next(x for x, value in self.spans.items() if value == self.offset)
+        self.targets.clear()
+        c.strip(y, "", "panel")
+        c.put(y, 2, "节点", "card_muted")
+        c.put(y, host_w + 3, "GPU  状态", "card_muted")
+        c.put(y, track - 5, "负载", "card_muted")
+        title = f"前{self.offset}次" if self.offset else (f"最近 {length} 次  →  最新" if span >= 18 else "最新")
+        c.put(y, track, shorten(title, span), "card_aqua", True)
+        x = track + span + 1
+        for name, n in fields:
+            c.put(y, x, name, "card_muted")
+            x += n
+        capacity = c.height - y - 2
+        self.start = max(0, min(self.start, self.index, len(self.rows) - capacity))
+        self.start = max(self.start, self.index - capacity + 1)
+        for dy, (i, gpu) in enumerate(self.rows[self.start:self.start + capacity], 1):
+            row, index = y + dy, self.start + dy - 1
+            selected = index == self.index
+            self.targets[row] = index
+            node = self.nodes[i]
+            if selected:
+                c.strip(row, "", "focus")
+            c.put(row, 0, "▶" if selected else "▎", server_accent(i), True)
+            label = shorten(node.host, host_w) if width(node.host) <= host_w else "…" + tail_from(
+                node.host, width(node.host) - host_w + 1)
+            c.put(row, 2, label, server_accent(i), selected)
+            if not gpu:
+                c.put(row, host_w + 3, shorten(self.notice(node), c.cols - host_w - 4), "warn")
+                continue
+            state, tone = radar_state(node, gpu, c.now, max_used)
+            live = node.fresh_at(c.now)
+            samples = radar_samples(node, gpu)
+            c.put(row, host_w + 3, f"{gpu.index:02d}", "focus_aqua" if selected else "normal", True)
+            c.put(row, host_w + 8, state, tone, True)
+            value = samples[-1 - self.offset] if self.offset < len(samples) and (live or self.offset) else None
+            c.put(row, track - 5, percent(value).rjust(4), "focus" if selected else "normal", selected)
+            start, run, color = track, "", None
+            for col, offset in self.spans.items():
+                glyph, ink = "·", "rule"
+                if offset < len(samples):
+                    v = samples[-1 - offset]
+                    if v is None:
+                        glyph, ink = "×", "muted"
+                    else:
+                        band = min(7, max(0, round(v * .07)))
+                        glyph = "▁▂▃▄▅▆▇█"[band]
+                        ink = RADAR_INK[band] if live else "ghost"
+                if col == cursor and self.offset:
+                    ink = "flash_focus"
+                elif c.motion and not offset and node.pulsing(c.now) and ink not in ("muted", "rule"):
+                    ink = "flash_base"
+                if ink != color and run:
+                    c.put(row, start, run, color, selected)
+                    start, run = col, ""
+                color, run = ink, run + glyph
+            c.put(row, start, run, color, selected)
+            x = track + span + 1
+            values = {"显存": gpu_vram_percent(gpu), "温度": f"{gpu.temp:g}°" if gpu.temp is not None else "—",
+                      "显存占用": memory(gpu), "进程归属": node.current.owner_summary(gpu.uuid) or "—"}
+            for field, n in fields:
+                c.put(row, x, shorten(values[field] if live else "—", n - 1),
+                      temp_tone(gpu.temp) if field == "温度" and live else "violet" if live else "muted")
+                x += n
+        if not self.rows:
+            c.put(y + 1, 1, "没有符合条件的 GPU", "warn")
+        return capacity
+
+    def preview(self, c, y, user):
+        if not self.selected or c.height - y < 3:
+            return
+        i, gpu = self.selected
+        node = self.nodes[i]
+        if not gpu or not node.fresh_at(c.now):
+            return
+        procs = [p for p in node.current.processes if p.uuid == gpu.uuid and (not user or p.user == user)]
+        procs.sort(key=lambda p: (p.user, -(p.memory or 0), p.pid))
+        value = "进程数据不完整" if node.current.warning else f"{len(procs)} 个进程"
+        c.strip(y, f"  {node.host}  /  GPU {gpu.index:02d}    {value}", "panel")
+        for line, proc in enumerate(procs[:c.height - y - 2], y + 1):
+            task, _ = task_command(proc.command)
+            c.put(line, 2, f"{pad(proc.user, 16)}  {proc.pid:>7}   {process_size(proc.memory):>12}   {task}", "muted")
+
+    def render(self, c, idle, user, max_used, dense, demo):
+        self.update(idle, user, max_used, c.now)
+        filters = "  ".join(filter(None, ("仅空闲" if idle else "", f"用户 {user}" if user else "")))
+        y = self.summary(c, max_used, demo, filters)
+        if not dense and self.rows and c.height >= 17 and c.cols >= 52:
+            h = min(18, max(7, round(c.height * .42)), max(7, c.height - y - 3 - len(self.rows)))
+            if c.height >= 25 and c.cols >= 100:
+                h = max(10, h)
+            self.focus(c, y, h, max_used)
+            y += h
+        capacity = self.waterfall(c, y, max_used)
+        if not dense and c.cols >= 58:
+            self.preview(c, y + 1 + len(self.rows), user)
+        progress = f"{self.index + 1}/{len(self.rows)}" if self.rows else ""
+        hint = "↑↓ 选卡  ←→ 回看  0 最新  Enter 进程  v 布局  i 空闲  w 返回  × 缺测  · 无样本"
+        if c.cols < 74:
+            hint = "↑↓卡 ←→历史 q返回  Enter 进程  0 最新"
+        Dashboard.footer(c, hint, progress)
+        return capacity
+
+
 class Dashboard:
     def __init__(self, monitor, args):
         self.monitor = monitor
@@ -2825,6 +3185,10 @@ class Dashboard:
         self.before_users = "overview"
         pie = getattr(args, "pie", False)
         self.view = "users" if pie or getattr(args, "users", False) else "overview"
+        self.radar = RadarView(self.nodes)
+        self.radar_query = None
+        if getattr(args, "radar", False):
+            self.view = "radar"
         self.users = UsersView(self.user, UserTrends(getattr(monitor, "interval", 5)))
         self.users.pie = pie
         self.scroll = 0
@@ -2897,10 +3261,55 @@ class Dashboard:
             self.process.reset_selection()
             self.gpu_scroll = 0
 
+    def open_card(self):
+        if not self.radar.selected:
+            return
+        host, gpu = self.radar.selected
+        self.select(host)
+        self.radar_query = self.process.query
+        self.process.query = f"gpu:{gpu.index}" if gpu else ""
+        self.process.reset_selection()
+        self.gpu_focus = False
+        self.detail_cards = False
+        self.gpu_scroll = 0
+        self.view = "detail"
+        self.last_click = None
+
+    def toggle_radar(self):
+        if self.view == "radar":
+            self.view = "overview"
+            self.focus_into_view = True
+            if self.radar.selected:
+                self.select(self.radar.selected[0])
+        else:
+            if self.radar_query is not None:
+                self.process.query = self.radar_query
+                self.radar_query = None
+                self.process.reset_selection()
+            elif self.view != "users":
+                self.radar.update(self.idle, self.user, self.max_used, time.monotonic(), self.selected)
+            self.view = "radar"
+        self.last_click = None
+
     def mouse_event(self, report):
         code, x, y = report
         x, y = x - 1, y - 1
         button = code & ~28
+        if self.view == "radar":
+            if button in (64, 65, 66, 67):
+                step = -1 if button in (64, 66) else 1
+                if button >= 66 or code & 4:
+                    self.radar.seek(-step)
+                else:
+                    self.radar.move(step)
+            elif button == 0:
+                token = self.radar.click(x, y)
+                now = time.monotonic()
+                if token and self.last_click and self.last_click[0] == token and now - self.last_click[1] < .35:
+                    self.open_card()
+                else:
+                    self.last_click = (token, now) if token else None
+            return
         if self.view == "users":
             if button in (64, 65, 66, 67):
                 step = -1 if button in (64, 66) else 1
@@ -2957,6 +3366,8 @@ class Dashboard:
             self.process.inspect_scroll = max(0, self.process.inspect_scroll + delta)
         elif self.view == "users":
             self.users.move(delta)
+        elif self.view == "radar":
+            self.radar.move(delta)
         elif self.gpu_focus:
             self.gpu_scroll = max(0, self.gpu_scroll + delta * self.gpu_stride)
         else:
@@ -3002,11 +3413,15 @@ class Dashboard:
             return True
         if self.view == "users":
             self.users.update(self.nodes, time.monotonic(), self.idle, self.max_used)
+        if self.view == "radar":
+            self.radar.update(self.idle, self.user, self.max_used, time.monotonic())
         if isinstance(key, tuple):
             self.mouse_event(key)
             return True
         if key in ("?", curses.KEY_F1):
             self.help_open = True
+        elif key in ("w", "W"):
+            self.toggle_radar()
         elif key in ("r", "R"):
             self.monitor.refresh()
         elif key in ("v", "V"):
@@ -3024,7 +3439,7 @@ class Dashboard:
             self.move_scroll(self.page_size)
         elif key in (curses.KEY_PPAGE, "b"):
             self.move_scroll(-self.page_size)
-        elif (key in ("a", "A") and self.view != "users") or (key == "p" and self.view == "overview"):
+        elif (key in ("a", "A") and self.view != "users") or (key == "p" and self.view in ("overview", "radar")):
             self.before_users = self.view
             self.view = "users"
             self.users = UsersView(self.user, self.users.history)
@@ -3067,6 +3482,25 @@ class Dashboard:
                 self.edit = self.users.query
             elif key in ("\n", "\r", curses.KEY_ENTER):
                 self.users.open(self.process, self.nodes)
+        elif self.view == "radar":
+            if key in ("q", "Q", "\x1b", "\x08", "\x7f", curses.KEY_BACKSPACE):
+                self.toggle_radar()
+            elif key in (curses.KEY_UP, "k"):
+                self.radar.move(-1)
+            elif key in (curses.KEY_DOWN, "j"):
+                self.radar.move(1)
+            elif key in (curses.KEY_LEFT, "h"):
+                self.radar.seek(1)
+            elif key in (curses.KEY_RIGHT, "l"):
+                self.radar.seek(-1)
+            elif key in (curses.KEY_HOME, "g"):
+                self.radar.move(-10**9)
+            elif key in (curses.KEY_END, "G"):
+                self.radar.move(10**9)
+            elif key == "0":
+                self.radar.offset = 0
+            elif key in ("\n", "\r", "d", "D", curses.KEY_ENTER):
+                self.open_card()
         elif self.view == "overview":
             if key in ("q", "Q"):
                 return False
@@ -3089,8 +3523,11 @@ class Dashboard:
                         self.select(index)
         else:
             if key in ("q", "Q", "\x1b", "\x08", "\x7f", curses.KEY_BACKSPACE):
-                self.view = "overview"
-                self.focus_into_view = True
+                if self.radar_query is not None:
+                    self.toggle_radar()
+                else:
+                    self.view = "overview"
+                    self.focus_into_view = True
             elif key in (curses.KEY_LEFT, curses.KEY_BTAB):
                 self.select((self.selected - 1) % len(self.nodes))
             elif key in (curses.KEY_RIGHT, "\t"):
@@ -3167,13 +3604,15 @@ class Dashboard:
             visible = [idx for idx, _ in groups]
             if self.selected not in visible:
                 self.select(min(visible, key=lambda idx: abs(idx - self.selected)))
-        if self.view != "users" or self.process.inspected:
+        if self.view not in ("users", "radar") or self.process.inspected:
             self.render_header(canvas, now)
         if self.process.inspected:
             self.page_size, progress = self.process.render_inspector(canvas, self.node)
             self.footer(canvas, "Esc 返回  ↑↓ 滚动  PgUp/PgDn 翻页", progress)
         elif self.view == "users":
             self.page_size = self.users.render(canvas, self.nodes, self.idle, self.max_used, self.dense, self.demo)
+        elif self.view == "radar":
+            self.page_size = self.radar.render(canvas, self.idle, self.user, self.max_used, self.dense, self.demo)
         elif self.view == "overview":
             self.render_overview(canvas, now, groups)
         else:
@@ -3433,7 +3872,7 @@ class Dashboard:
             self.host_rows[y] = index
 
         progress = f"{self.scroll + 1}–{self.scroll + len(page)}/{len(rows)}" if page else ""
-        self.footer(canvas, "Enter 详情  a 用户视图  p 饼图  v 布局  i 空闲  u 筛选  r 刷新  ? 帮助  q 退出", progress)
+        self.footer(canvas, "Enter 详情  w 雷达  a 用户视图  p 饼图  v 布局  i 空闲  u 筛选  r 刷新  ? 帮助  q 退出", progress)
 
     def render_card_line(self, canvas, y, node, batch, line, *, inset=1, detailed=False):
         cards_per_row = len(batch)
@@ -3783,6 +4222,8 @@ class Dashboard:
         canvas.strip(0, "  gputop  /  快捷键", "brand")
         lines = [
             "总览    ↑↓ 选节点 · Enter / 双击进入",
+            "雷达    w 进入或退出 · ↑↓ 选卡 · ←→ 回看负载 · 0 最新 · Enter 该卡进程",
+            "历史    按各节点最近 36 次采样对齐 · × 缺测 · · 尚无样本 · 显存和状态始终为当前值",
             "详情    ←→ / Tab 换节点 · q / Esc 返回",
             "用户    a 进入或返回 · ←→ 切换用户 · 0 全部 · / 搜索支持 host:主机",
             "排行    1–9 选择名次 · t 放大全员显存曲线 · v 紧凑布局",
@@ -3843,6 +4284,8 @@ class Dashboard:
                     relevant = self.nodes if self.view != "detail" else (self.node,)
                     effects = tuple(node.effect_tick(now) for node in relevant)
                     effects += (effect_tick(now, self.nav_at, NAV_SECONDS),)
+                    if self.view == "radar" and not self.dense and size[0] >= 24 and size[1] >= 101:
+                        effects += (int(now * 8),)
                     if self.view == "users":
                         effects += (effect_tick(now, self.users.motion_at, SWEEP_SECONDS),)
                     if self.view == "overview" and not self.dense and size[0] >= 18 and size[1] >= 90:
@@ -3870,7 +4313,31 @@ def paint(text, tone, enabled=True):
     return text
 
 
+def print_radar(monitor, args):
+    """One readable snapshot for pipes. Never invent earlier measurements."""
+    now = time.monotonic()
+    view = RadarView(monitor.nodes)
+    view.update(args.idle, args.user, args.max_used, now)
+    fresh = [g for n in monitor.nodes if n.fresh_at(now) for g in n.current.gpus]
+    demo = " DEMO" if args.demo else ""
+    print(f"gputop{demo} · 集群雷达   空闲 {sum(g.idle(args.max_used) for g in fresh)}/{len(fresh)}"
+          f"   显存 {memory_totals(fresh)}   最近 {HISTORY_SIZE} 次采样  × 缺测")
+    for i, gpu in view.rows:
+        node = monitor.nodes[i]
+        if not gpu:
+            print(node.host, view.notice(node))
+            continue
+        state, _ = radar_state(node, gpu, now, args.max_used)
+        util = percent(gpu.util if node.fresh_at(now) else None)
+        line = spark(radar_samples(node, gpu), HISTORY_SIZE).replace("·", "×")
+        print(f"{node.host}   GPU {gpu.index:02d}   {state}  {util:>4}  {line}")
+    if not view.rows:
+        print("没有符合条件的 GPU")
+
+
 def print_nodes(monitor, args):
+    if getattr(args, "radar", False):
+        return print_radar(monitor, args)
     if getattr(args, "users", False) or getattr(args, "pie", False):
         return print_users(monitor, args)
     nodes = monitor.nodes
@@ -3946,6 +4413,9 @@ def main(argv=None):
     parser.add_argument("-w", "--interval", type=valid_number, default=5.0, help="刷新间隔（秒，默认 5）")
     parser.add_argument("-t", "--timeout", type=valid_number, default=6.0, help="单次 SSH/GPU 探测超时（秒，默认 6）")
     parser.add_argument("-j", "--jobs", type=job_count, default=8, help="最大并发 SSH 探测数（默认 8）")
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--radar", action="store_true", help="打开集群雷达和最近 36 次负载瀑布图")
+    modes.add_argument("--studio", action="store_true", help="启动本机图形化集群面板")
     parser.add_argument("--pie", action="store_true", help="显示用户、空闲显存和其他占用的容量分布")
     parser.add_argument("-U", "--users", action="store_true", help="按用户汇总跨主机显存和 GPU 进程")
     parser.add_argument("-u", "--user", help="按 Linux 用户名筛选")
@@ -3963,6 +4433,8 @@ def main(argv=None):
     parser.add_argument("--no-mouse", action="store_true", help="禁用鼠标捕获")
     parser.add_argument("--version", action="version", version=f"%(prog)s {VERSION}")
     args = parser.parse_args(argv)
+    if (args.studio or args.radar) and (args.once or args.list or args.debug or args.users or args.pie):
+        parser.error("--studio 或 --radar 不能与 --once、--list、--debug、--users、--pie 同用")
     if args.user:
         args.user = clean(args.user)
 
@@ -3990,11 +4462,23 @@ def main(argv=None):
         monitor = Monitor(targets, args, demo_probe if args.demo else probe)
         if args.demo:
             seed_demo(monitor.nodes, args.interval)
+        if args.studio:
+            from studio import serve
+            await serve(monitor, args)
+            return
         if screen is None:
             await monitor.once()
             print_nodes(monitor, args)
         else:
             await Dashboard(monitor, args).run(screen)
+
+    if args.studio:
+        try:
+            asyncio.run(run())
+        except (ImportError, OSError):
+            print("无法启动 Studio。请检查安装文件是否完整，以及本机回环地址是否可监听。", file=sys.stderr)
+            return 1
+        return 0
 
     interactive = (not (args.once or args.debug) and sys.stdin.isatty() and sys.stdout.isatty()
                    and os.environ.get("TERM") not in {None, "", "dumb"})

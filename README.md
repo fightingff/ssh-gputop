@@ -4,6 +4,29 @@
 
 Terminal dashboard for NVIDIA GPUs across SSH hosts. Try `./gputop --demo` for the cluster overview, `./gputop --demo --pie` for free and per-user VRAM shares, or `./gputop --demo --users` for rankings, trends and GPU processes.
 
+[**打开算力之城**](https://fightingff.github.io/ssh-gputop/) · [终端雷达](#终端雷达) · [安装](#快速开始)
+
+[![算力之城，按 GPU 分楼的可交互集群全景](docs/images/studio.png)](https://fightingff.github.io/ssh-gputop/)
+
+## 算力之城
+
+运行 `gputop --demo --studio` 查看本地演示。运行 `gputop --studio` 查看所选 SSH 节点。复制终端打印的临时地址到浏览器，按 Ctrl+C 停止。也可直接打开 `docs/index.html`，只会播放匿名模拟数据。
+
+- 每台主机是一块底板，每张 GPU 是一座塔。拖动旋转，滚轮缩放，双击复位。切换「负载」「显存」「温度」改变塔高。点底部节点聚焦，点塔查看历史曲线、显存、功耗和进程。
+- 空闲为绿，低载为青。高温阈值为 80 °C。普通在用卡为蓝色，负载达到 68% 时为紫色。缺失的测量值用灰色或横线显示。顶部统计对应命令行选定的在线卡，不会跟随画布筛选变化。
+- 「全景热图」按 GPU 列出负载采样。「用户排行」按进程显存总量排序，点击用户名展开 PID 和设备，再点进程即可定位到对应塔。
+- 「负载回放」可拖动或自动播放最近 36 个采样。每个节点按采样次序对齐，采样时间可能有差异。回放只重建负载，顶部和节点栏保留进入时的快照。按 Esc 退出回放。
+- 本地服务仅监听 127.0.0.1，地址每次生成。页面包含主机名、用户名、PID 和遥测信息，请勿分享真实地址和截图。完整进程命令和 SSH 错误详情留在终端。公开网站不连接本地服务。
+- 运行 `python3 -B -m unittest discover` 测试采集与界面。安装 Playwright 和独立 Chromium 后，运行 `node test_browser.cjs` 测试静态演示和回环服务。
+
+## 终端雷达
+
+![终端雷达与最近 36 次负载采样](docs/images/radar.png)
+
+按 `w` 或运行 `gputop --radar` 进入。每台主机内按 GPU 号排序。↑↓ 选卡，←→ 回看单次负载，0 回到最新。Enter 进入选中卡的进程，q 返回，v 切换紧凑模式。× 表示缺测，显存、温度和状态只表示最新数据。原有总览、排行榜和饼图入口保留。
+
+## 终端总览与详情
+
 截图使用演示数据，服务器和用户均以编号显示。
 
 ![集群总览，服务器分组和空闲卡绿边](docs/images/overview.png)
@@ -39,6 +62,8 @@ bash install.sh              # 将 gputop 命令安装到 ~/.local/bin
 | `gputop -1` | 采集一次并输出表格。管道或重定向也会自动用这种模式 |
 | `gputop --users` / `gputop -U` | 直接打开跨主机显存排行榜 |
 | `gputop -1 --users` | 输出按用户分组的显存和进程快照 |
+| `gputop --studio` | 在本机启动可交互的 3D 集群视图 |
+| `gputop --radar` | 打开集群雷达与负载瀑布图 |
 | `gputop --pie` / `gputop -1 --pie` | 打开显存分布环形图 / 打印一次分布快照 |
 | `gputop -i` | 仅显示空闲显卡 |
 | `gputop -u USER` | 总览筛出该用户占用的 GPU，详情筛出该用户的进程 |

@@ -22,7 +22,7 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Optional
 
-VERSION = "3.1.0"
+VERSION = "3.1.1"
 TARGET_PATTERNS = ("gpu*", "cuda*", "nvidia*", "4090*", "5090*")
 EXCLUDED_HOSTS = {"github.com", "gitlab.com", "gitee.com", "bitbucket.org",
                   "ssh.github.com"}
@@ -42,7 +42,7 @@ GPU_AVAILABILITY = {
     "idle": ("空闲", "good"),
     "low": ("低载", "warn"),
 }
-GPU_CARD_BACKGROUNDS = {"idle": 235, "low": 233}
+GPU_CARD_BACKGROUNDS = {"idle": 235, "low": 234}
 IDLE_GPU_EDGE = "▌"
 GPU_CARD_ROLES = {
     "card", "card_muted", "card_edge", "card_aqua", "card_aqua_deep", "card_violet", "card_violet_deep",
@@ -228,9 +228,16 @@ class GPU:
             return "idle"
         return "low" if ratio <= LOW_VRAM_RATIO else None
 
-    def free_memory_label(self):
+    @property
+    def available_mib(self):
+        if self.memory_ratio is None:
+            return None
         free = self.free if self.free is not None and self.free <= self.total else self.total - self.used
-        return f"余{max(0, free) / 1024:.1f}G"
+        return max(0, free)
+
+    def free_memory_label(self):
+        free = self.available_mib
+        return f"余{free / 1024:.1f}G" if free is not None else "—"
 
 
 @dataclass(frozen=True)
@@ -1102,15 +1109,19 @@ def paint_gpu_title(canvas, y, x, room, node, gpu, state):
     else:
         edge = "lane_warn" if state == "low" else "gpu_frame" if live else "rule"
         canvas.for_gpu_state(state).put(y, x, "▎", edge, True)
-    canvas.put(y, x + 1, f"GPU {gpu.index:02d}", "idle_number" if state == "idle" else title, True)
-    name_x = x + 9
+    primary = "idle_number" if state == "idle" else title if live else "card_muted"
+    secondary = "gpu_secondary" if live else "card_muted"
+    canvas.put(y, x + 2, f"GPU {gpu.index:02d}", primary, True)
     temp = f"{gpu.temp:.0f}°C" if gpu.temp is not None else "—"
-    power = f"  {gpu.power:.0f}W" if gpu.power is not None and room >= 32 else ""
-    status = shorten(temp + power, max(0, room - 12))
-    right = x + room - 2 - width(status)
-    canvas.put(y, name_x, shorten(gpu.name, max(0, right - name_x - 1)), title)
-    tone = {"warn": title + "_hot", "bad": title + "_alarm"}.get(temp_tone(gpu.temp), title) if live else title
-    canvas.put(y, right, status, tone if live else title)
+    power = f"{gpu.power:.0f}W" if gpu.power is not None and room >= 31 else ""
+    right = x + room - 1
+    if power:
+        size = max(4, width(power))
+        canvas.put(y, right - size, power.rjust(size), secondary)
+        right -= size + 1
+    ink = {"bad": "gpu_title_alarm", "warn": "gpu_title_hot"}.get(temp_tone(gpu.temp), secondary)
+    canvas.put(y, right - width(temp), temp, ink if live else secondary, live and ink != secondary)
+    canvas.put(y, x + 10, shorten(gpu.name, max(0, right - width(temp) - x - 11)), secondary)
 
 
 def paint_scope(c, x, y, w, h, history, echo=None):
@@ -1136,8 +1147,9 @@ def paint_scope(c, x, y, w, h, history, echo=None):
                        else "card_aqua" if row < h - 1 else "rail_aqua")
                 c.put(y + row, x + col, ch, ink, True)
             elif under:
-                c.put(y + row, x + col, "⡇" if col % 2 == 0 else "⡆",
-                      "card_plot_low" if 0 <= distance < 3 else "scope_fill")
+                ink = "scope_fill" if row < h - 1 else "scope_low"
+                c.put(y + row, x + col, "⠅" if col % 2 == 0 else "⠨",
+                      "card_plot_low" if 0 <= distance < 2 else ink)
             elif col % 4 == 0:
                 c.put(y + row, x + col, "·", "chart_grid")
 
@@ -1232,27 +1244,32 @@ def paint_card_row(canvas, y, x, room, node, gpu, line, max_used):
         tone = ("card_aqua" if load else "card_violet") if live else "card_muted"
         c.put(y, left, "负载" if load else "显存", "card_muted")
         c.put(y, left + 5, value.rjust(4), c.metric_tone(node, key, tone), True)
-        if not load:
-            capacity = memory(gpu)
-            if width(capacity) <= room - 19:
-                right -= width(capacity)
-                c.put(y, right, capacity, c.metric_tone(node, (gpu.uuid, "capacity"), tone), True)
-                right -= 1
+        # Reserve a fixed right gutter so that the two gauges have the same scale.
+        tail = min(14, max(10, room // 3))
+        capacity = memory(gpu)
+        if width(capacity) > tail:
+            capacity = shorten(f"{gpu.used / 1024:.1f}G", tail) if gpu.used is not None else "—"
+        if load:
+            trend = braille_plot(node.history.get(gpu.uuid, ()), tail, 1, stretch=True)[0]
+            c.put(y, right - tail, trend, "rail_aqua" if live else "card_muted")
+        else:
+            c.put(y, right - width(capacity), capacity,
+                  c.metric_tone(node, (gpu.uuid, "capacity"), tone), True)
         peak = recent_peak(node.history.get(gpu.uuid, ())) if load and live else None
-        c.meter(y, left + 10, right - left - 10, ratio, tone, "card_edge",
+        c.meter(y, left + 10, right - left - 11 - tail, ratio, tone, "card_edge",
                 peak=peak, sweep=c.sweep(node, key))
         return
     owner = node.current.owner_summary(gpu.uuid)
-    if state == "idle":
-        available = gpu.free_memory_label()
-        c.put(y, left, available, "idle_title", True)
-        left += width(available) + 1
-    available = right - left
-    size = min(28, max(5, available - min(width(owner), max(12, available // 2)) - 1))
-    trend = braille_plot(node.history.get(gpu.uuid, ()), size, 1, stretch=True)[0]
-    c.put(y, left, trend, "card_aqua" if live else "card_muted")
-    if owner:
-        c.put(y, left + size + 1, shorten(owner, max(0, available - size - 1)), "card" if live else "card_muted")
+    tail = gpu.free_memory_label() if gpu.memory_ratio is not None and live else ""
+    if state == "idle" and not owner:
+        c.put(y, left, "空闲", "idle_title", True)
+    elif owner:
+        owner_room = right - left - width(tail) - 1
+        c.put(y, left, shorten(owner, max(0, owner_room)), "card" if live else "card_muted")
+    else:
+        c.put(y, left, "—", "card_muted")
+    if tail:
+        c.put(y, right - width(tail), tail, "idle_title" if state == "idle" else "card_muted", state == "idle")
 
 
 
@@ -1265,30 +1282,31 @@ CITY_COLORS = {
     "city_grid": (235, 232, 4, -1),
     "city_wire": (24, 232, 4, -1),
     "city_bus": (31, 232, 6, -1),
-    "city_panel": (238, 234, 4, -1),
-    "city_plate": (235, 234, 4, -1),
-    "city_step": (24, 233, 4, -1),
-    "city_frame": (31, 233, 6, -1),
-    "city_pulse": (255, 24, 7, 6),
+    "city_plate": (234, 232, 4, -1),
+    "city_step": (232, 236, 4, -1),
+    "city_frame": (236, 234, 6, -1),
     "city_node": (153, 235, 7, 4),
     "city_target": (16, 231, 0, 7),
     "city_ray": (255, 232, 7, -1),
+    "city_trim": (234, 236, 4, -1),
 }
 for _name, _edge, _mid, _deep, _base in (
-    ("mint", 86, 42, 22, 2),
-    ("ice", 123, 39, 24, 6),
-    ("iris", 219, 141, 54, 5),
-    ("fire", 222, 208, 94, 3),
+    ("mint", 158, 79, 23, 2),
+    ("ice", 159, 74, 24, 6),
+    ("iris", 225, 147, 60, 5),
+    ("fire", 223, 215, 94, 3),
     ("gray", 250, 243, 238, 7),
 ):
     CITY_COLORS.update({
-        f"city_{_name}_dim": (_mid, 232, _base, -1),
-        f"city_{_name}_core": (_edge, _deep, 7, _base if _base != 7 else 0),
+        f"city_{_name}_cap": (_mid, 232, _base, -1),
         f"city_{_name}_roof": (_edge, _mid, 7, _base if _base != 7 else 0),
-        f"city_{_name}_rack": (_mid, 234, _base, -1),
-        f"city_{_name}_side": (_deep, 233, _base, -1),
+        f"city_{_name}_lip": (_deep, _mid, _base, -1),
+        f"city_{_name}_edge": (_edge, _deep, 7, _base if _base != 7 else 0),
+        f"city_{_name}_rack": (_mid, _deep, _base, -1),
+        f"city_{_name}_side": (_deep, 234, _base, -1),
         f"city_{_name}_tag": (_edge, 235, _base, -1),
-        f"city_{_name}_line": (_mid, 233, _base, -1),
+        f"city_{_name}_line": (_mid, 234, _base, -1),
+        f"city_{_name}_foot": (234, _deep, 0, _base),
     })
 
 
@@ -1317,7 +1335,7 @@ def paint_city(c, x, y, w, h, cards, selected, angle, metric):
     pitch = 2.05
     for num, (host, group, cols, rows) in enumerate(dims):
         if triangle:
-            u, v = ((-2.55, .34), (2.29, -2.76), (2.11, 2.43))[num]
+            u, v = ((-2.69, .37), (2.42, -2.77), (2.05, 2.63))[num]
         else:
             row, col = divmod(num, bands)
             count = min(bands, len(dims) - row * bands)
@@ -1378,6 +1396,11 @@ def paint_city(c, x, y, w, h, cards, selected, angle, metric):
     ox = w / 2 - horizontal * (left + right) / 2
     oy = h / 2 - scale * (bottom + top) / 2
 
+    # Keep the scene centered on a half-cell lattice. A subtle change in
+    # rotation should move the silhouette, not re-dither the whole rack.
+    ox = round(ox * 2) / 2
+    oy = round(oy * 4) / 4
+
     def project(a, b, z=0):
         u, v = view(a, b, z)
         return ox + u * horizontal, oy + v * scale
@@ -1419,7 +1442,7 @@ def paint_city(c, x, y, w, h, cards, selected, angle, metric):
                 yield px, mid, min(crosses), max(crosses)
 
     # Fine grid and right-angle traces leading into the host sockets.
-    for j in range(-7, 8):
+    for j in range(-6, 7):
         for a, b in ((1, 0), (0, 1)):
             p, q = j * a * 1.7, j * b * 1.7
             start = project(p - 10 * b, q - 10 * a)
@@ -1427,89 +1450,97 @@ def paint_city(c, x, y, w, h, cards, selected, angle, metric):
             trace(start, end, "city_grid", stride=5)
     for num, (a, b, dw, _, _) in enumerate(boards):
         dst = a + (-1 if num % 2 == 0 else 1) * (dw / 2 + 1.24)
-        for j in range(4):
-            v = b + (j - 1.5) * .19
+        for j in range(2):
+            v = b + (j - .5) * .25
             pts = [project(a, v), project(dst, v), project(dst + .9, v - 1), project(dst + 4, v - 1)]
             for p, q in zip(pts, pts[1:]):
-                trace(p, q, "city_wire", (tick * .37 + j * .2) % 1)
+                trace(p, q, "city_wire", (tick * .21 + j * .34) % 1)
+
+    def split_at(y_edge):
+        # A single cell represents two adjacent planes. Eighth blocks give
+        # the sloped edge a much finer silhouette than whole character rows.
+        return "█▇▆▅▄▃▂▁ "[round((y_edge % 1) * 8)]
 
     names = []
     for a, b, dw, dh, host in sorted(boards, key=depth):
         pts = [project(*p) for p in corners(a, b, dw, dh)]
         for col, _, far, near in columns(pts):
-            for row in range(math.ceil(far), math.floor(near) + 1):
-                cell(col, row, "·" if (col + row) % 5 == 0 else " ", "city_panel")
-            if h >= 21:
-                cell(col, math.floor(near) + 1, "▀", "city_step" if col % 6 else "city_frame")
-        for j, (p, q) in enumerate(zip(pts, pts[1:] + pts[:1])):
-            trace(p, q, "city_frame" if p[0] > q[0] else "city_bus", (tick * .22 + j * .23) % 1)
+            cell(col, math.floor(far), split_at(far), "city_plate")
+            for row in range(math.ceil(far), math.floor(near)):
+                cell(col, row, " ", "city_frame")
+            cell(col, math.floor(near), split_at(near), "city_frame")
+            cell(col, math.floor(near) + 1, split_at(near), "city_step")
+        groove = [project(*p) for p in corners(a, b, dw - .24, dh - .24)]
+        for start, end in zip(groove, groove[1:] + groove[:1]):
+            trace(start, end, "city_ice_side")
         names.append((*max(pts, key=lambda p: p[1]), host))
 
     towers.sort(key=depth)
     for a, b, _, i, ink, _, _, _ in towers:
-        u, v = project(a, b)
-        for col, _, far, near in columns([project(*p) for p in corners(a, b, 1.33, 1.33)]):
-            for row in range(math.floor(far + .25), round(near)):
-                cell(col, row, " ", "city_plate", i)
-            cell(col, round(near), "▔", ink + "rack", i)
-        for j in range(66):
-            if j % 16 >= 4:
-                phase = j * math.tau / 66
-                pixel(u + horizontal * .88 * math.cos(phase), v + scale * .44 * math.sin(phase),
-                      "city_ray" if i == selected else ink + "dim")
+        pts = [project(*p) for p in corners(a, b, 1.35, 1.35)]
+        for col, _, far, near in columns(pts):
+            cell(col, math.floor(far), split_at(far), "city_frame", i)
+            for row in range(math.ceil(far), math.floor(near)):
+                cell(col, row, " ", "city_trim", i)
+            cell(col, math.floor(near), split_at(near), "city_trim", i)
+        if i == selected:
+            for p, q in zip(pts, pts[1:] + pts[:1]):
+                trace(p, q, "city_ray", (tick * .19) % 1)
 
     tags = []
     for a, b, level, i, ink, index, reading, idle in towers:
         u, v = project(a, b)
-        rise = max(1, level * scale * .405)
-        roof = [project(*p, level) for p in corners(a, b, .89, .89)]
-        front = max(roof, key=lambda p: p[1])[0]
+        rise = max(.75, level * scale * .405)
+        # Translate the roof as a single unit so the rack lights do not
+        # move independently when panning by a fraction of a cell.
+        u, v = round(u * 2) / 2, round(v * 2) / 2
+        roof = [(u + dx * horizontal, v - rise + dy * scale)
+                for dx, dy in (view(*p) for p in corners(0, 0, .88, .88))]
+        face = max(roof, key=lambda p: p[1])[0]
         crest = min(p[1] for p in roof)
-        ribs = (math.floor(min(p[0] for p in roof)), math.floor(front),
-                math.ceil(max(p[0] for p in roof)) - 1)
-        # Each visible wall shares its upper edge with the roof.
+        left = round(min(p[0] for p in roof))
+        right = round(max(p[0] for p in roof)) - 1
+        joint = math.floor(face)
         for px, mid, far, near in columns(roof):
-            light = (mid < front) == (front >= u)
+            if not left <= px <= right:
+                continue
+            front = mid < face
             y0 = math.floor(far)
-            y1 = max(y0 + 1, round(near))
-            y2 = max(y1 + 1, round(near + rise))
-            cell(px, y2, "▀", ink + "line", i)
-            for py in range(y1, y2):
-                row = py - y1
-                if px in ribs:
-                    ch = "▌" if mid < u else "▐"
-                    tone = "city_pulse" if i == selected and px == ribs[1] else ink + "core"
+            y1 = math.floor(near)
+            y2 = max(y1 + 1, math.floor(near + rise))
+            cell(px, y0, split_at(far), ink + "cap", i)
+            for py in range(y0 + 1, y1):
+                cell(px, py, " ", ink + "roof", i)
+            if y1 > y0:
+                cell(px, y1, split_at(near), ink + "lip", i)
+            for py in range(y1 + 1, y2):
+                if px == joint:
+                    ch, tone = "│", ink + "edge"
+                elif px == left:
+                    ch, tone = "│", ink + "rack"
+                elif px == right:
+                    ch, tone = "│", ink + "line"
                 elif reading == "—":
                     ch, tone = "┊", ink + "side"
-                elif light:
-                    ch = "▰" if (px * 7 + row * 13 + i) % 6 else "▪"
-                    tone = ink + ("core" if (row + int(tick * 4)) % 7 == 0 else "rack")
+                elif front:
+                    ch = "▪" if px == joint - 1 else "▁"
+                    tone = ink + ("edge" if px == joint - 1 else "rack")
                 else:
-                    ch = "⠛" if (row + px) % 3 else "⠶"
-                    tone = ink + ("line" if (px + row + int(tick * 2)) % 5 == 0 else "side")
+                    ch, tone = "▁", ink + "side"
                 cell(px, py, ch, tone, i)
-            for py in range(y0, y1):
-                if py == y0:
-                    ch = "▁▂▃▄▅▆▇█"[max(0, min(7, round(7 - (far - y0) * 7)))]
-                    cell(px, py, ch, ink + "dim", i)
-                elif py == y1 - 1:
-                    cell(px, py, "▂", ink + "roof", i)
-                else:
-                    cell(px, py, "·", ink + "core", i)
+            if front or px == joint:
+                cell(px, y2, split_at(near + rise), ink + "foot", i)
+            else:
+                cell(px, y2, split_at(near + rise), "city_frame", i)
         cap = "?" if reading == "—" else "◉"
-        cell(round(u), round(v - rise - .5), cap, "city_target" if i == selected else ink + "core", i)
-        tags.append((i, round(u), round(crest) - 1, index, reading, idle, ink))
-        if i == selected and scale >= 4:
-            for j in range(12):
-                phase = j / 12 + tick * .24
-                ax = round(u + math.sin(phase * math.tau) * horizontal * .8)
-                ay = round(v - rise + math.cos(phase * math.tau) * scale * .43)
-                if 0 <= ax < w and 0 <= ay < h and buf[ay][ax][2] is None:
-                    cell(ax, ay, "▪", "city_ray", i)
+        cell(math.floor(u), math.floor(v - rise), cap, ink + "roof", i)
+        tags.append((i, round(u), math.floor(crest) - 1, index, reading, idle, ink))
+        if i == selected:
             for j in range(1, 5):
-                col, row = round(u), math.floor(crest) - 1 - j
+                col, row = math.floor(u), math.floor(crest) - 1 - j
                 if 0 <= col < w and 0 <= row < h and buf[row][col][2] is None:
-                    cell(col, row, "┊", "city_ray" if int(tick * 5) % 4 == j - 1 else "city_wire", i)
+                    tone = "city_ray" if int(tick * 2) % 4 == j - 1 else "city_bus"
+                    cell(col, row, "│", tone, i)
 
     # Flush identical colors in runs to minimize curses calls.
     hits = {}
@@ -1529,7 +1560,8 @@ def paint_city(c, x, y, w, h, cards, selected, angle, metric):
         if size > w:
             return
         half = size // 2
-        offsets = [(0, 0), (0, -1), (-half, 0), (half, 0), (0, 1), (-half, -1), (half, -1)]
+        offsets = [(0, 0), (0, -1), (-1, 0), (1, 0), (-half, 0), (half, 0),
+                   (-half, -1), (half, -1), (0, -2), (0, 1)]
         if owner is None:
             # Seek free space beside or below the front corner before
             # moving a host name onto the face of a neighboring tower.
@@ -1540,7 +1572,9 @@ def paint_city(c, x, y, w, h, cards, selected, angle, metric):
             py = min(h - 1, max(0, v + dy))
             if any((col, py) in occupied for col in range(px, px + size)):
                 continue
-            covered = sum((x + col, y + py) in hits for col in range(px, px + size)) if owner is None else 0
+            covered = sum((x + col, y + py) in hits for col in range(px - 1, px + size + 1))
+            close = any((col, py + offset) in occupied for col in range(px, px + size) for offset in (-1, 1))
+            covered = covered * 2 + abs(dx) + abs(dy) + int(close) * 3
             if best is None or covered < best[0]:
                 best = covered, px, py
             if not covered:
@@ -1563,11 +1597,12 @@ def paint_city(c, x, y, w, h, cards, selected, angle, metric):
         else:
             text = f"{index:02}" + ("空" if idle else "—" if reading == "—" else "")
         if i == selected:
-            label(u, v, f"▶{text}◀", "city_target", i)
+            label(u, v, f" {text} ", "city_target", i)
         else:
-            label(u, v, text, ink + "tag", i)
+            label(u, v, " " + text + " " if w >= 98 else text, ink + "tag", i)
     for u, v, host in names:
-        label(round(u), round(v) + 1, shorten(host, max(5, min(14, w // 5))), "city_node")
+        text = shorten(host, max(5, min(14, w // 5)))
+        label(round(u), round(v) + 1, " " + text + " " if w >= 98 else text, "city_node")
     return hits
 
 
@@ -1590,6 +1625,11 @@ class Palette:
         "blue": (117, 232, 6, -1),
         "teal": (79, 232, 6, -1),
         "brand": (255, 234, 7, 4),
+        "nav_active": (159, 24, 7, 4),
+        "gpu_secondary": (249, 235, 7, 4),
+        "edge_aqua": (30, 232, 6, -1),
+        "edge_violet": (60, 232, 5, -1),
+        "edge_mint": (29, 232, 2, -1),
         "brand_aqua": (87, 234, 6, 4),
         "brand_muted": (250, 234, 7, 4),
         "panel": (252, 234, 7, -1),
@@ -1602,17 +1642,18 @@ class Palette:
         "ink_blue": (39, 232, 4, -1),
         "ink_purple": (141, 232, 5, -1),
         "card": (255, 234, 7, -1),
-        "card_muted": (246, 234, 7, -1),
-        "card_edge": (240, 234, 4, -1),
-        "card_aqua": (87, 234, 6, -1),
+        "card_muted": (248, 234, 7, -1),
+        "card_edge": (239, 234, 4, -1),
+        "card_aqua": (123, 234, 6, -1),
         "card_aqua_deep": (31, 234, 6, -1),
-        "card_violet": (183, 234, 5, -1),
+        "card_violet": (189, 234, 5, -1),
         "card_violet_deep": (98, 234, 5, -1),
         "card_good": (85, 234, 2, -1),
         "card_warn": (222, 234, 3, -1),
         "card_bad": (211, 234, 1, -1),
         "card_plot_mid": (44, 234, 6, -1),
         "card_plot_low": (31, 234, 6, -1),
+        "scope_low": (237, 234, 4, -1),
         "tag_aqua": (87, 235, 6, -1),
         "tag_violet": (183, 235, 5, -1),
         "tag_good": (120, 235, 2, -1),
@@ -1621,14 +1662,14 @@ class Palette:
         "lane_aqua": (44, 234, 6, -1),
         "lane_violet": (99, 234, 5, -1),
         "lane_good": (108, 234, 2, -1),
-        "lane_warn": (137, 234, 3, -1),
+        "lane_warn": (101, 234, 3, -1),
         "lane_muted": (245, 234, 7, -1),
-        "gpu_title": (255, 236, 7, 4),
-        "gpu_title_hot": (222, 236, 3, 4),
-        "gpu_title_alarm": (211, 236, 1, 4),
-        "gpu_frame": (60, 234, 4, -1),
-        "idle_edge": (114, 235, 2, -1),
-        "idle_number": (151, 236, 2, 4),
+        "gpu_title": (255, 235, 7, 4),
+        "gpu_title_hot": (222, 235, 3, 4),
+        "gpu_title_alarm": (210, 235, 1, 4),
+        "gpu_frame": (239, 234, 4, -1),
+        "idle_edge": (85, 235, 2, -1),
+        "idle_number": (121, 235, 2, 4),
         "idle_title": (151, 235, 2, -1),
         "low_title": (180, 233, 3, -1),
         "telemetry_cpu": (120, 234, 2, -1),
@@ -1652,13 +1693,13 @@ class Palette:
         "rail_violet_tip": (225, 234, 7, -1),
         "rail_cpu": (77, 234, 2, -1),
         "rail_cpu_tip": (194, 234, 7, -1),
-        "peak": (255, 234, 7, -1),
+        "peak": (249, 234, 7, -1),
         "chart_grid": (238, 234, 4, -1),
     }
     for metal, fg, bright, middle, deep, basic in (
-        ("gold", 220, 230, 214, 136, 3),
-        ("silver", 81, 195, 75, 32, 6),
-        ("bronze", 209, 223, 203, 130, 1),
+        ("gold", 222, 230, 179, 136, 3),
+        ("silver", 153, 195, 110, 67, 6),
+        ("bronze", 216, 223, 173, 130, 1),
     ):
         COLORS[metal] = (fg, 232, basic, -1)
         COLORS[metal + "_face"] = (fg, 234, basic, -1)
@@ -1669,7 +1710,7 @@ class Palette:
     for hue, tint in (("vacant", 158), ("gold", 230), ("silver", 195), ("bronze", 223)):
         COLORS[hue + "_glint"] = (tint, 232, 7, -1)
     COLORS["ghost"] = (242, 232, 7, -1)
-    for hue, shadow in zip(RANK_COLORS, (136, 31, 166, 98, 35, 132, 32, 36, 172, 37)):
+    for hue, shadow in zip(RANK_COLORS, (136, 67, 130, 98, 35, 132, 32, 36, 172, 37)):
         COLORS[hue + "_trail"] = (shadow, 232, COLORS[hue][2], -1)
         if hue in MEDALS:
             COLORS[hue + "_face_trail"] = (shadow, 234, COLORS[hue][2], -1)
@@ -1680,8 +1721,8 @@ class Palette:
     })
 
     COLORS.update(CITY_COLORS)
-    COLORS["scope_fill"] = (24, 234, 4, -1)
-    COLORS["orbit_mesh"] = (48, 234, 2, -1)
+    COLORS["scope_fill"] = (23, 234, 4, -1)
+    COLORS["orbit_mesh"] = (79, 234, 2, -1)
     for hue in ("aqua", "violet", "good", "warn", "bad", "rose", "blue", "teal", "muted"):
         COLORS["chip_" + hue] = (232, COLORS[hue][0], 0, COLORS[hue][2])
 
@@ -1709,7 +1750,7 @@ class Palette:
         if name.startswith(("gpu_idle_", "gpu_low_")) and name not in self.attrs:
             name = name.split("_", 2)[2]
         return self.attrs.get(name, curses.A_REVERSE if name == "brand"
-                              or name.startswith(("focus", "flash", "chip_", "city_target")) else 0)
+                              or name.startswith(("focus", "flash", "chip_", "city_target", "nav_active")) else 0)
 
 
 METER_COLORS = {
@@ -2132,7 +2173,13 @@ class ProcessView:
             canvas.put(header_y, list_w - len(shift) - 1, shift, "muted")
 
         previous_owner = None
-        for row, (index, gpu_index) in enumerate(entries, header_y + 1):
+        # Add space between groups only when every row fits.
+        spaced = grouped and len(shown) == len(self.rows) and len(entries) + len(counts) - 1 <= capacity
+        row = header_y
+        for index, gpu_index in entries:
+            row += 1
+            if index is None and spaced and previous_owner is not None:
+                row += 1
             channel = self.channel(gpu_index)
             if index is None:
                 self.render_group(canvas, row, list_w, gpu_index, channel, counts[gpu_index], node)
@@ -2140,16 +2187,15 @@ class ProcessView:
             proc = self.rows[index]
             self.clicked_rows[row] = index
             selected = index == self.index
-            shade = index % 2 == 0
+            shade = not grouped and index % 2 == 0
             normal, muted, accent, memory_tone = (
                 ("focus", "focus_muted", "focus_aqua", "focus_violet") if selected else
                 ("card", "card_muted", "card_aqua", "card_violet") if shade else
                 ("normal", "muted", "aqua", "violet"))
             if selected or shade:
                 canvas.band(row, 0, list_w, "", normal)
-            if selected or grouped:
-                rail = "▸" if selected else "│"
-                canvas.put(row, 0, rail, accent if selected else ("lane_" + channel if node.live else muted))
+            if selected:
+                canvas.put(row, 0, "▸", accent, True)
 
             gpu = self.gpus.get(proc.uuid)
             vram = process_size(proc.memory)
@@ -2167,7 +2213,7 @@ class ProcessView:
                     following = self.rows[index + 1] if index + 1 < len(self.rows) else None
                     continues = following and (following.uuid, following.user) == (proc.uuid, proc.user)
                     user_label = " ├" if continues else " ╰"
-                fields = [(user_label, accent), (str(proc.pid), muted), (vram, value_tone)]
+                fields = [(user_label, muted if owner == previous_owner else accent), (str(proc.pid), muted), (vram, value_tone)]
                 previous_owner = owner
             else:
                 fields = [(str(gpu_index) if gpu else "?", accent), (str(proc.pid), muted),
@@ -2177,7 +2223,7 @@ class ProcessView:
             canvas.cells(row, ((value, size, tone) for (value, tone), (_, size) in zip(fields, headers)))
             if selected:
                 pid_x = 2 + (user_w if grouped else gpu_w)
-                canvas.band(row, pid_x, pid_w - 1, str(proc.pid), "chip_aqua" if node.live else "focus_stale", True)
+                canvas.put(row, pid_x, str(proc.pid), "focus_aqua" if node.live else "focus_stale", True)
             if show_meter:
                 canvas.meter(row, mem_start + 11, 4, process_usage(proc, gpu),
                              memory_tone if node.live else muted, muted)
@@ -2188,8 +2234,7 @@ class ProcessView:
                     canvas.band(row, task_start, command_w - 1, tail_from(command, self.horizontal), normal)
                 else:
                     task = shorten(task, command_w - 1)
-                    task_tone = ("focus" if selected else accent) if node.live else muted
-                    canvas.put(row, task_start, task, task_tone, True)
+                    canvas.put(row, task_start, task, normal if node.live else muted, selected)
                     free = command_w - width(task) - 2
                     if args and free > 0:
                         canvas.put(row, task_start + width(task) + 1, shorten(args, free), muted)
@@ -2198,7 +2243,7 @@ class ProcessView:
 
     @staticmethod
     def channel(gpu_index):
-        channels = ("aqua", "violet", "good", "warn")
+        channels = ("aqua", "violet")
         return channels[gpu_index % len(channels)] if gpu_index is not None else "muted"
 
     def render_group(self, canvas, y, columns, gpu_index, channel, count, node):
@@ -2213,8 +2258,9 @@ class ProcessView:
         gpu = next((g for g in self.gpus.values() if g.index == gpu_index), None)
         if gpu and right >= 48:
             canvas.put(y, 11, shorten(gpu.name, right - 34), "card_muted")
-            load = f"GPU {percent(gpu.util).rjust(4)}  VRAM {gpu_vram_percent(gpu).rjust(4)}"
-            canvas.put(y, right - 22, load, "card_" + channel if live else "card_muted")
+            canvas.put(y, right - 23, "GPU       VRAM", "card_muted")
+            canvas.put(y, right - 19, percent(gpu.util).rjust(4), "card_aqua" if live else "card_muted")
+            canvas.put(y, right - 8, gpu_vram_percent(gpu).rjust(4), "card_violet" if live else "card_muted")
 
     def render_sidebar(self, canvas, y, x, room, node):
         proc = self.selected
@@ -2223,13 +2269,14 @@ class ProcessView:
         color = "card_" + channel if node.live else "card_muted"
         inner = room - 4
         rows = canvas.height - y - 2
-        canvas.box(y, x, room, rows, "ink_purple")
+        canvas.box(y, x, room, rows, "rule")
         left = x + 2
         bottom = y + rows - 1
         label = f" GPU {gpu.index:02d} " if gpu else " GPU  ? "
         canvas.put(y, left, " 进程预览 ", "violet", True)
-        canvas.band(y + 1, left, 9, label, "chip_" + channel if node.live else "panel", True)
-        canvas.put(y + 1, left + 11, shorten(f"PID {proc.pid}", inner - 11), "card_muted")
+        canvas.band(y + 1, left, 9, label, "tag_" + channel if node.live else "panel", True)
+        pid = f"PID {proc.pid}"
+        canvas.put(y + 1, left + inner - width(pid), pid, "card_muted")
         task, _ = task_command(proc.command)
         canvas.put(y + 2, left, shorten(task, inner), color, True)
         canvas.put(y + 3, left, "用户", "card_muted")
@@ -2240,7 +2287,7 @@ class ProcessView:
             usage += f"  ·  {ratio * 100:.1f}%"
         value_tone = canvas.metric_tone(node, process_identity(proc), "card_violet")
         if rows >= 17:
-            canvas.put(y + 5, left, "显存", "card_muted")
+            canvas.put(y + 5, left, "显存  /  单卡占比", "card_muted")
             canvas.put(y + 6, left, process_size(proc.memory), value_tone, True)
             if ratio is not None:
                 digits = str(min(100, max(0, round(ratio * 100))))
@@ -2501,8 +2548,8 @@ def ring_cells(cols, rows):
     return [(row, col, dots) for (row, col), dots in cells.items()]
 
 
-def share_digits(c, cx, cy, percent, tone):
-    """Centered, three rows high and at most 14 columns wide."""
+def share_digits(c, cx, cy, percent, tone, *, spacious=False):
+    """Keep three rows of digits clear of the dial even at its smallest size."""
     value = percent.rstrip("%")
     if value == "100.0":
         value = "100"
@@ -2514,8 +2561,8 @@ def share_digits(c, cx, cy, percent, tone):
         if prefix:
             text = ("<" if line == 1 else " ") + text
         if percent.endswith("%"):
-            text += "%" if line == 2 else " "
-        color = tone + "_glint" if line == 0 and tone + "_glint" in Palette.COLORS else tone
+            text += (" " if spacious else "") + ("%" if line == 2 else " ")
+        color = tone + "_glint" if line < 2 and tone + "_glint" in Palette.COLORS else tone
         c.put(cy + line - 1, cx - len(text) // 2, text, color, True)
 
 
@@ -2585,7 +2632,7 @@ def capacity_ribbon(c, y, x, span, split, focus):
         if end > start:
             if focus and name != focus:
                 tone = "ghost" if tone == "muted" else tone + "_trail"
-            c.put(y, x + start, "▰" * (end - start), tone, True)
+            c.put(y, x + start, "─" * (end - start), tone)
         start = end
 
 
@@ -2594,7 +2641,7 @@ def user_phase(c, changed_at):
         return None
     # Briefly accelerate on data changes, then settle into a slow orbit.
     t = max(0, c.now - changed_at)
-    return (t / 8 + .78 * (1 - math.exp(-2.6 * t))) % 1 if math.isfinite(t) else None
+    return (t / 14 + .20 * (1 - math.exp(-1.8 * t))) % 1 if math.isfinite(t) else None
 
 
 def dial_readout(c, cx, cy, rows, split, part):
@@ -2603,13 +2650,7 @@ def dial_readout(c, cx, cy, rows, split, part):
     if rows < 12:
         c.put(cy, cx - width(percent) // 2, percent, tone, True)
         return
-    share_digits(c, cx, cy, percent, tone)
-    if rows >= 19:
-        for side in (-1, 1):
-            for i in range(3):
-                tip = "▸" if side < 0 else "◂"
-                c.put(cy, cx + side * (8 + i) - int(side > 0),
-                      tip if i == 0 else "·", tone if i == 0 else "ghost", True)
+    share_digits(c, cx, cy, percent, tone, spacious=rows >= 15)
     offset = 3 if rows >= 15 else 2
     for delta, text, color in [(-offset, label, tone), (offset, process_size(amount), "normal")]:
         text = shorten(text, rows - 2)
@@ -2771,44 +2812,14 @@ def name_lines(name, columns):
 
 
 def paint_name(c, y, center, room, name, metal, phase):
-    """Use the terminal's own bold glyphs. Keep motion outside the nameplate."""
+    """One high-contrast nameplate, with room for a long login on two lines."""
     lines = name_lines(name, room - 2)
-    span = min(room, max(14, max(map(width, lines)) + 6))
+    span = min(room, max(13, max(map(width, lines)) + 4))
     left = center - span // 2
-    face = metal + "_face"
-    if len(lines) == 1:
-        c.put(y, left, "▗" + "▄" * (span - 2) + "▖", face)
     for row, text in enumerate(lines, y + 2 - len(lines)):
-        c.band(row, left, span, " " * ((span - width(text)) // 2) + text, metal + "_badge", True)
-    c.put(y + 2, left, "▝" + "▀" * (span - 2) + "▘", face)
-    wings = min((room - span) // 2 - 1, 12)
-    for i in range(wings):
-        # Graduated outriggers with a single outward travelling reflection.
-        flare = phase is not None and int(phase * (wings + 4)) == i
-        for x in (left - 2 - i, left + span + 1 + i):
-            c.put(y + 1, x, "▰" if i < wings * .7 else "▪",
-                  metal + ("_light" if flare else "_face" if i < 3 else "_dim"))
-
-
-def paint_crest(c, y, center, span, metal, tall, phase):
-    """Metallic crown and stepped, mirrored wings over the three nameplates."""
-    champion = metal == "gold"
-    middle = "▐████████▌" if champion and tall else "▙▄▟▙▄▟" if champion else (
-        "S I L V E R" if metal == "silver" else "B R O N Z E")
-    start = center - len(middle) // 2
-    end = start + len(middle)
-    c.put(y, start, middle, metal, True)
-    if champion and tall:
-        c.put(y - 1, start, "▙   ▟▙   ▟", "gold_glint", True)
-    reach = min(18, (span - len(middle)) // 2 - 2)
-    for i in range(reach):
-        distance = i / reach
-        flare = phase is not None and i == int(phase * (reach + 4))
-        color = metal + ("_glint" if flare else "_trail" if distance > .6 else "")
-        for x in (start - 2 - i, end + 1 + i):
-            c.put(y, x, "▀" if distance < .35 else "▰" if distance < .75 else "·", color)
-            if tall and i >= 2:
-                c.put(y - 1, x, "▄" if distance < .6 else "▂" if distance < .8 else "▁", color)
+        c.band(row, left, span, " " * ((span - width(text)) // 2) + text, "focus", True)
+        c.put(row, left, "▏", metal + "_face")
+        c.put(row, left + span - 1, "▕", metal + "_face")
 
 
 def podium_memory(c, y, center, room, size, metal):
@@ -2821,7 +2832,7 @@ def podium_memory(c, y, center, room, size, metal):
         return
     spaces = min(len(value) - 1, room - required)
     pos = center - (required + spaces) // 2
-    color = metal + "_face"
+    color = metal + "_light"
     for i, char in enumerate(value):
         if char == ".":
             c.put(y + 2, pos, "▄", color)
@@ -2830,7 +2841,7 @@ def podium_memory(c, y, center, room, size, metal):
             pos += paint_digits(c, y, pos, char, color)
         if i < spaces:
             pos += 1
-    c.put(y + 2, pos + 1, unit, metal + "_light", True)
+    c.put(y + 2, pos + 1, unit, metal + "_face", True)
 
 
 class UsersView:
@@ -2922,26 +2933,21 @@ class UsersView:
             group = self.usage.users[name]
             selected = self.name == name
             metal = MEDALS[i]
-            color, bright, dim = metal + "_face", metal + "_light", metal + "_dim"
+            color, bright = metal + "_face", metal + "_light"
             phase = user_phase(c, self.motion_at)
-            top = y + (2 if tall else 1)
+            top = y + (1 if tall and i else 0)
             bottom = y + h - 1
             self.targets.append((left, y, w, h, name))
             center = left + w // 2
-            for line in range(top, bottom + 1):
-                c.band(line, left, w, "", "card")
-                c.put(line, left, "▌" if selected else "│", bright if selected else dim)
-                c.put(line, right - 1, "▐" if selected else "│", bright if selected else dim)
-            paint_crest(c, top - 1, center, w, metal, tall, phase)
-            c.put(top, left + 4, "─" * (w - 5), color if selected else dim)
-            c.put(top, right - 1, "╮", color if selected else dim)
+            edge = color if selected else "card_edge"
+            c.box(top, left, w, bottom - top + 1, edge)
             badge = f" {i + 1:02d} "
-            c.put(top, left, badge, metal + "_badge", True)
+            c.put(top, left + 2, badge, metal + "_badge", True)
             if selected:
-                c.put(top, left + 4, " ▸ 选中 ", metal + "_badge", True)
+                c.put(top, left + 6, " ▸ ", color, True)
             percent = share_label(self.vram.share(name))
             size = group.size
-            c.put(top, right - width(percent) - 3, " " + percent + " ", bright, True)
+            c.put(top, right - width(percent) - 4, " " + percent + " ", color, True)
             paint_name(c, top + 1, center, w - 4, name, metal, phase)
             podium_memory(c, top + 4, center, w - 2, size, metal)
             if tall:
@@ -2949,13 +2955,14 @@ class UsersView:
                 stats = shorten(stats, w - 2)
                 c.put(bottom - 1, center - width(stats) // 2, stats, "card_muted")
                 samples = self.history.series(name)
-                chart_y = top + 7
+                chart_y = top + 8
                 plot_trends(c, left + 2, chart_y, w - 4, bottom - chart_y - 1,
                             [(samples, color, bright)], trend_range([samples]), "chart_grid", phase)
-            c.meter(bottom, left + 2, w - 4, self.vram.share(name),
-                    color, "card_edge", sweep=phase)
-            c.put(bottom, left, "╰", color if selected else dim)
-            c.put(bottom, right - 1, "╯", color if selected else dim)
+            # A thin progress edge shares the same capacity scale as the dial.
+            fraction = self.vram.share(name)
+            length = round((w - 4) * (fraction or 0))
+            if length:
+                c.put(bottom, left + 2, "─" * length, color, True)
         return y + h
 
     def share_ledger(self, c, y, left, room, body, rows, phase):
@@ -2963,44 +2970,44 @@ class UsersView:
         stride = min(4, (body - 1) // len(rows))
         top = y + 1 + (body - 1 - len(rows) * stride) // 2
         end = left + room
-        c.band(top, left, room, "  归属", "panel", True)
-        c.put(top, end - 38, "设备与进程", "card_muted")
-        c.put(top, end - 14, "显存", "card_muted")
-        c.put(top, end - 4, "占比", "card_muted")
+        c.band(top, left, room, "     归属", "panel", True)
+        c.put(top, end - 35, "GPU", "card_muted")
+        c.put(top, end - 27, "进程", "card_muted")
+        c.put(top, end - 13, "显存", "card_muted")
+        c.put(top, end - 5, "占比", "card_muted")
         for i, (label, amount, tone, name) in enumerate(rows):
             line = top + 1 + i * stride + int(stride == 4)
             active = bool(name and name == self.name)
             if active:
-                c.band(line, left, room, "", "focus")
+                c.band(line, left + 4, room - 4, "", "focus")
             rank = self.usage.ranks.get(name)
-            mark = f" {rank:02d} " if rank else " ▰▰ "
-            badge = tone + "_badge" if tone in MEDALS else tone
-            c.put(line, left, mark, badge, True)
-            c.put(line, left + 4, "▸" if active else " ", tone, True)
-            c.put(line, left + 5, shorten(label, room - 44), tone, True)
-            if name:
-                group = self.usage.users[name]
-                stats = f"{group.cards} GPU  ·  {group.pids} 进程"
-            elif i == 0:
-                stats = f"{self.vram.cards} GPU"
-            else:
-                stats = "未归属"
-            c.put(line, end - 38, shorten(stats, 18), "focus_muted" if active else "muted")
+            mark = f" {rank:02d} " if rank else " ▰  "
+            c.put(line, left, mark, tone, True)
+            if active:
+                c.put(line, left + 4, "▸", "focus_aqua", True)
+            c.put(line, left + 5, shorten(label, room - 45), "focus" if active else tone, True)
+            group = self.usage.users.get(name)
+            # A capacity-wide free or unassigned amount has no owning process.
+            dim = "focus_muted" if active else "muted"
+            for edge, value in ((end - 32, group.cards if group else None),
+                                (end - 23, group.pids if group else None)):
+                text = str(value) if value is not None else "—"
+                c.put(line, edge - width(text), text, dim)
             size = process_size(amount)
             fraction = self.vram.ratio(amount)
-            c.put(line, end - width(size) - 8, size, "focus" if active else "normal", True)
-            c.put(line, end - 6, share_label(fraction).rjust(6), tone, True)
-            span = room - 2
-            c.meter(line + 1, left + 2, span, fraction, tone, "rule")
+            c.put(line, end - width(size) - 9, size, "focus" if active else "normal", True)
+            c.put(line, end - 7, share_label(fraction).rjust(6), "focus_aqua" if active else tone, True)
+            span = room - 6
+            c.meter(line + 1, left + 5, span, fraction, tone, "rule")
             # A travelling highlight is clipped to the measured length. Even
             # very small and missing allocations never grow a fabricated bar.
             filled = round((fraction or 0) * span * 2) // 2
             if filled >= 2:
                 shadow = "ghost" if tone == "muted" else tone + "_trail"
-                c.put(line + 1, left + 2, "▰" * (filled // 2), shadow)
+                c.put(line + 1, left + 5, "▰" * (filled // 2), shadow)
                 tip = int((filled + 4) * phase) if phase is not None else filled
                 if tip < filled:
-                    c.put(line + 1, left + 2 + tip, "▰", "normal", True)
+                    c.put(line + 1, left + 5 + tip, "▰", "normal", True)
             self.targets.append((left, line, room, 2, name))
 
     def distribution(self, c, y, w, h, full):
@@ -3032,15 +3039,6 @@ class UsersView:
             ring_y = y + 1 if stacked else y + 1 + (body - ring_h) // 2
             draw_ring(c, ring_x, ring_y, ring_w, ring_h,
                       split, focus[3], phase, self.targets)
-            if full and ring_h >= 15 and pad_x >= 2:
-                for yy, first, last in ((ring_y + 1, "╭────", "────╮"),
-                                        (ring_y + ring_h - 2, "╰────", "────╯")):
-                    c.put(yy, ring_x - 1, first, "rule")
-                    c.put(yy, ring_x + ring_w - 4, last, "rule")
-                for sign in (-1, 1):
-                    edge = ring_x - 1 if sign < 0 else ring_x + ring_w
-                    for j in range(-2, 3):
-                        c.put(ring_y + ring_h // 2 + j, edge, "▪" if j else "▰", "ghost" if j else focus[2])
             if full and ring_h >= 7:
                 dial_readout(c, ring_x + ring_w // 2, ring_y + ring_h // 2, ring_h, split, focus)
             if stacked:
@@ -3053,15 +3051,16 @@ class UsersView:
             legend = body >= 5 and w - left >= 40
             cy = y + 1 + (body - 1) // 2
             cx = left + 7
-            share_digits(c, cx, cy, share_label(split.ratio(amount)), tone)
+            share_digits(c, cx, cy, share_label(split.ratio(amount)), tone, spacious=True)
             left += 16
             if not legend:
                 c.put(cy - 1, left, shorten(label, w - left), tone, True)
                 c.put(cy, left, shorten(process_size(amount), w - left), "normal", True)
                 c.meter(cy + 1, left, w - left, split.ratio(amount), tone, "rule")
                 return
-            label = shorten(label, 14)
-            c.put(cy + 2, cx - width(label) // 2, label, tone, True)
+            # The legend identifies each share; avoid repeating the focal login.
+            label = "所选占比" if focus[3] else "空闲占比"
+            c.put(cy + 2, cx - width(label) // 2, label, "muted", True)
         room = w - left
         users = split.parts[1:-1]
         stride = 2 if full and (len(users) + 2) * 2 <= body else 1
@@ -3129,7 +3128,10 @@ class UsersView:
             if room < 7:
                 c.put(y, offset + x, f"+{len(shown) - i}", "card_muted")
                 break
-            label = shorten("▰ " + name, min(19, room))
+            rank = self.usage.ranks.get(name)
+            # The podium is already a full-width legend for the three leaders.
+            label = (f"▰ {rank:02d}" if offset and c.height >= 22 and rank and rank <= 3
+                     else shorten("▰ " + name, min(19, room)))
             tone = self.usage.tones[name]
             c.put(y, offset + x, label, tone + "_face" if tone in MEDALS else tone, True)
             self.targets.append((offset + x, y, width(label), 1, name))
@@ -3175,15 +3177,15 @@ class UsersView:
         c.put(y, x + 1, "▸" if selected else " ", fg, True)
         rank = u.ranks.get(name)
         label = f"{rank:02d} " if rank else "— " if name else ""
-        c.put(y, x + 2, label, tone, True)
+        rank_ink = "focus_aqua" if selected else tone + "_face" if tone in MEDALS else tone
+        c.put(y, x + 2, label, rank_ink, True)
         c.put(y, x + 2 + width(label), shorten(name or "全部用户", w - width(size) - width(label) - 4), bg, True)
         c.put(y, x + w - width(size) - 1, size, fg, True)
         if h < 2 or group is None:
             return
         fraction = self.vram.share(name)
         ratio = share_label(fraction)
-        phase = user_phase(c, self.motion_at) if selected else None
-        bar_color = tone + "_face" if tone in MEDALS else "card_aqua" if selected else tone
+        bar_color = rank_ink if selected or name else "card_muted"
         samples = self.history.series(name) if name else []
         mini = min(17, (w - 11) // 2) if sum(v is not None for v in samples) > 1 else 0
         if mini:
@@ -3191,7 +3193,7 @@ class UsersView:
             line = braille_plot(samples, mini, 1, stretch=True, bottom=low, top=high)[0]
             c.put(y + 1, x + w - 8 - mini, line, bar_color, True)
         c.meter(y + 1, x + 3, w - 11 - mini - int(bool(mini)), fraction, bar_color,
-                "focus_muted" if selected else "card_edge", sweep=phase)
+                "focus_muted" if selected else "card_edge")
         c.put(y + 1, x + w - 7, ratio.rjust(6), "focus_muted" if selected else "card_muted")
         if h >= 3:
             stats = f"{group.hosts} 台  ·  {group.cards} GPU  ·  {group.pids} 进程"
@@ -3203,7 +3205,8 @@ class UsersView:
         self.split = min(38, c.cols // 3) if c.cols >= 108 and c.height >= 18 else 0
         if self.split:
             w = self.split - 2
-            c.band(y, 1, w, f" 显存排行   {len(self.usage.names)} 用户", "panel", True)
+            c.band(y, 1, w, " 显存排行", "panel", True)
+            c.put(y, w - 11, "显存 / 占比", "card_muted", True)
             room = c.height - y - 2
             stride = 2 if dense or room < 15 or count * 3 > room else 3
             visible = max(1, (room + 1) // stride)
@@ -3296,17 +3299,6 @@ class UsersView:
         self.update(nodes, c.now, idle, max_used)
         self.targets.clear()
         u = self.usage
-        c.strip(0, "  ▂▄▆ gputop    用户视图", "brand")
-        if c.cols >= 64:
-            c.put(0, 27, " 显存分布 " if self.pie else " 显存排行榜 ", "silver_badge" if self.pie else "gold_badge", True)
-        c.put(0, 2, "▂▄▆", "brand_aqua", True)
-        scope = ("仅空闲  " if idle else "") + (f"/ {self.query}  " if self.query else "")
-        tag = f"在线 {u.online}/{len(nodes)}" + ("   DEMO" if demo else "")
-        start = 44 if c.cols >= 64 else 27
-        room = c.cols - width(tag) - start - 2
-        if room >= 0:
-            c.put(0, start, shorten(scope, room), "brand_aqua")
-            c.put(0, c.cols - width(tag) - 2, tag, "brand_muted")
         summary = f"进程显存 {u.total.size}   {len(u.names)} 用户   {u.total.pids} 进程"
         if u.total.pids != len(u.total.rows):
             summary += f"   {len(u.total.rows)} 条占用"
@@ -3318,7 +3310,7 @@ class UsersView:
             x = c.cols - width(notice) - 2
             c.put(1, x, notice, "warn")
             room = x - 3
-        c.put(1, 2, shorten(summary, room), "aqua", True)
+        c.put(1, 2, shorten(summary, room), "normal", True)
         if self.vram.total:
             caption = "空闲 " + process_size(self.vram.free)
             x = 5 + width(summary)
@@ -3374,7 +3366,7 @@ class UsersView:
 
 # The matrix is indexed by each host's own probe attempts. Matching columns
 # are equally old in samples, not necessarily simultaneous across SSH hosts.
-RADAR_INK = ("good", "teal", "aqua", "blue", "violet", "rose", "warn", "bad")
+RADAR_INK = ("good", "teal", "blue", "aqua", "violet", "rose", "bronze", "bad")
 
 
 def radar_state(node, gpu, now, max_used):
@@ -3495,25 +3487,11 @@ class RadarView:
             return node.current.gpu_warning
         return "未读到 GPU" if node.current else "等待首次采样"
 
-    def summary(self, c, max_used, demo, filters):
+    def summary(self, c, max_used, filters):
         live = [node for node in self.nodes if node.fresh_at(c.now)]
         gpus = [g for n in live for g in n.current.gpus]
         partial = len(live) < len(self.nodes) or any(n.current.gpu_warning for n in live)
         unread = sum(g.util is None or g.memory_ratio is None for g in gpus)
-        label = "集群雷达"
-        if c.cols >= 55:
-            label = "▂▄▆ gputop  /  " + label + "   WATERFALL"
-        tag = f"在线 {len(live)}/{len(self.nodes)}" + ("  DEMO" if demo else "")
-        right = c.cols - width(tag) - 1
-        c.strip(0, "", "brand")
-        c.put(0, 1, shorten(label, right - 2), "brand_aqua", True)
-        c.put(0, right, tag, "brand_muted", True)
-        if c.cols >= 96:
-            legend = (right + width(label) - 24) // 2
-            c.put(0, legend, "0%", "brand_muted")
-            for k, color in enumerate(RADAR_INK):
-                c.put(0, legend + 3 + 2 * k, "▁▂▃▄▅▆▇█"[k] * 2, color, True)
-            c.put(0, legend + 20, "100%", "brand_muted")
         idle = sum(g.idle(max_used) for g in gpus)
         capacity = memory_totals(gpus)
         c.strip(1, "", "panel")
@@ -3706,10 +3684,10 @@ class RadarView:
             task, _ = task_command(proc.command)
             c.put(line, 2, f"{pad(proc.user, 16)}  {proc.pid:>7}   {process_size(proc.memory):>12}   {task}", "muted")
 
-    def render(self, c, idle, user, max_used, dense, demo):
+    def render(self, c, idle, user, max_used, dense):
         self.update(idle, user, max_used, c.now)
         filters = "  ".join(filter(None, ("仅空闲" if idle else "", f"用户 {user}" if user else "")))
-        y = self.summary(c, max_used, demo, filters)
+        y = self.summary(c, max_used, filters)
         if not dense and self.rows and c.height >= 17 and c.cols >= 52:
             h = min(18, max(7, round(c.height * .42)), max(7, c.height - y - 3 - len(self.rows)))
             if c.height >= 25 and c.cols >= 100:
@@ -3739,7 +3717,7 @@ def paint_terrain(c, x, y, w, h, traces, selected, offset, angle):
     lean = .22 + .08 * math.sin(angle)
     tilt = .08 + .035 * math.cos(angle)
     lift = .16 + .51 / n
-    sweep = c.now * .18 % 1 if c.motion else -1
+    sweep = c.now * .13 % 1 if c.motion else -1
 
     def point(i, j, load):
         t = j / (count - 1)
@@ -3751,6 +3729,11 @@ def paint_terrain(c, x, y, w, h, traces, selected, offset, angle):
     def dot(u, v, shade, owner, weight):
         cell = u // 2, v // 4
         mask, tone, index, rank = dots.get(cell, (0, None, None, -1))
+        # Keep the selected trace clean at every grid intersection.
+        if rank > weight and rank >= 3:
+            return
+        if weight > rank and weight >= 3:
+            mask = 0
         mask |= BRAILLE_MASKS[v % 4][u % 2]
         if weight >= rank:
             tone, index, rank = shade, owner, weight
@@ -3787,10 +3770,10 @@ def paint_terrain(c, x, y, w, h, traces, selected, offset, angle):
                 line(other, p, "blue" if j == cursor else "city_wire", i, 1, 2)
             if j == cursor:
                 line(point(i, j, 0), p, "aqua" if i == selected else "blue", i, 2, 2)
-            elif j % 2 == 0:
-                line(point(i, j, 0), p, "city_wire", i, 1, 3)
+            elif j % 3 == 0:
+                line(point(i, j, 0), p, "city_grid", i, 1, 3)
             glow = abs(j / (count - 1) - sweep) < .035
-            ink = "city_ray" if i == selected or glow else hue
+            ink = "city_ray" if i == selected else "aqua" if glow else hue
             line(last or p, p, ink, i, 5 if i == selected else 4 if glow else 3)
             last = p
     hits = {}
@@ -3860,15 +3843,50 @@ class CityView:
     def stamp(self):
         return f"前 {self.offset} 次" if self.offset else "最新"
 
+    def compare_samples(self, c, y, x, w, height):
+        """Show the same sample offset for the visible traces, ordered back to front."""
+        page = self.index // self.PAGE * self.PAGE
+        end = min(page + self.PAGE, len(self.rows))
+        visible = min(height, end - page)
+        top = max(page, min(end - visible, self.index - visible // 2))
+        c.put(y, x, "节点", "card_muted")
+        host_w = min(13, w - 15)
+        c.put(y, x + host_w, "GPU", "card_muted")
+        c.put(y, x + w - width(self.stamp), self.stamp, "card_muted")
+        for line in range(visible):
+            pos = top + line
+            host, gpu = self.rows[pos]
+            node = self.nodes[host]
+            value = self.sample(node, gpu)
+            active = self.index == pos
+            ink = "focus_aqua" if active else "card"
+            row = y + 1 + line
+            if active:
+                c.band(row, x, w, "", "focus")
+            first = line == 0 or self.rows[pos - 1][0] != host
+            caption = shorten(node.host, host_w - 2) if first or active else "  │"
+            c.put(row, x, ("▸" if active else " ") + caption, ink if first or active else "card_edge", active)
+            c.put(row, x + host_w, f"{gpu.index:02d}", ink, True)
+            size = w - host_w - 9
+            if value is not None:
+                filled = round(size * value / 100)
+                c.put(row, x + host_w + 4, "▰" * filled,
+                      "focus_aqua" if active else "rail_aqua" if value < 70 else "rail_violet")
+            c.put(row, x + w - 4, percent(value).rjust(4), ink, active)
+            for col in range(x, x + w):
+                self.hits[col, row] = pos
+        return y + visible + 2
+
+
     def sidebar(self, c, x, w, node, gpu, idle):
         h = c.height
         tone = "good" if idle else "aqua"
-        c.box(2, x, w, h - 4, tone)
+        c.box(2, x, w, h - 4, "card_edge")
         left, room = x + 2, w - 4
         device = f"  /  GPU {gpu.index:02d}"
         caption = shorten(node.host, max(1, room - width(device) - 1))
-        c.band(3, left, room, f" {caption}{device}", "chip_" + tone, True)
-        c.put(4, left, shorten(gpu.name, room - 6), "card", True)
+        c.band(3, left, room, f" {caption}{device}", "tag_" + tone, True)
+        c.put(4, left + 1, shorten(gpu.name, room - 6), "card_muted")
         if idle:
             c.put(4, left + room - 4, "空闲", "card_good", True)
         y = 6
@@ -3890,9 +3908,13 @@ class CityView:
             c.put(y, left + room - width(label), label, "card_muted")
             y += 4
         history = node.history.get(gpu.uuid, ())
-        if h >= 31:
+        if self.terrain and h >= 29:
+            y = self.compare_samples(c, y, left, room, h - 25)
+        elif h >= 31:
             height = min(8, h - 26)
-            c.put(y, left, f"负载曲线 · {len(history)} 次采样", "card_muted")
+            c.put(y, left, "负载曲线", "card_muted")
+            last = f"{len(history)} 次采样"
+            c.put(y, left + room - width(last), last, "card_muted")
             paint_scope(c, left, y + 1, room, height, history)
             y += height + 2
         watts = "—" if gpu.power is None else f"{gpu.power:.0f}W"
@@ -3913,6 +3935,9 @@ class CityView:
                 c.meter(y + 1, left, room, ratio, ink, "card_edge")
             y += 2
         owners = node.current.owners.get(gpu.uuid, {})
+        if h - y >= 8:
+            c.put(y, left, "─" * room, "card_edge")
+            y += 1
         if y < h - 4:
             label = "进程数据不完整" if node.current.warning else "显存归属" if owners else "无计算进程"
             c.put(y, left, label, "card_muted")
@@ -3923,23 +3948,18 @@ class CityView:
                 amount = "—" if size is None else f"{size/1024:.1f} GiB"
                 c.put(y, left, shorten(name, room - width(amount) - 1), "card", True)
                 c.put(y, left + room - width(amount), amount, "card_violet", True)
+            if gpu.memory_ratio is not None and y + 2 < h - 3:
+                c.put(h - 4, left, "可用显存", "card_muted")
+                free = f"{gpu.available_mib / 1024:.1f} GiB"
+                c.put(h - 4, left + room - width(free), free, "card_good", True)
 
-    def render(self, c, idle, user, max_used, dense, demo):
+    def render(self, c, idle, user, max_used, dense):
         self.hits.clear()
         self.update(idle, user, max_used, c.now)
         if self.last is not None and c.motion and self.spinning:
-            self.angle = (self.angle + min(.25, max(0, c.now - self.last)) * .18) % math.tau
+            self.angle = (self.angle + min(.25, max(0, c.now - self.last)) * .135) % math.tau
         self.last = c.now
         metric, label = self.METRICS[self.mode]
-        c.strip(0, "  gputop   /   " + ("负载地形" if self.terrain else "立体机房"), "brand")
-        if c.cols >= 46:
-            badge = f" 负载 · {self.stamp} " if self.terrain else f" 塔高 · {label} "
-            c.put(0, 26, badge, "chip_aqua", True)
-        if c.cols >= 72:
-            tag = "DEMO" if demo else "LIVE"
-            motion = "自动旋转" if self.spinning and c.motion else "固定视角"
-            info = f"{motion}   {len(self.rows)} GPU   {tag} "
-            c.put(0, c.cols - width(info), info, "brand_aqua", True)
         partial = any(not n.fresh_at(c.now) or n.current.gpu_warning for n in self.nodes)
         filt = "  ".join(filter(None, ("仅空闲" if idle else "", f"用户 {user}" if user else "",
                                         "部分节点或卡缺测" if partial else "")))
@@ -3980,7 +4000,7 @@ class CityView:
                     c.put(c.height - 2, 2, "低", "muted")
                     for i, color in enumerate(RADAR_INK):
                         c.put(c.height - 2, 5 + i*2, "▁▂▃▄▅▆▇█"[i] * 2, color, True)
-                    c.put(c.height - 2, 22, "高     旧  ──────→  新     白线为选中卡", "muted")
+                    c.put(c.height - 2, 22, "高   ·   白线为选中卡", "muted")
                 else:
                     x = 2
                     for text, ink in (("▰ 空闲", "good"), ("▰ 低显存", "aqua"), ("▰ 高显存", "violet"),
@@ -4011,6 +4031,8 @@ class CityView:
 
 
 class Dashboard:
+    TOUR_CUTS = (0, 4, 9, 12, 16, 20, 24, 28, 32)
+
     def __init__(self, monitor, args):
         self.monitor = monitor
         self.nodes = monitor.nodes
@@ -4051,6 +4073,7 @@ class Dashboard:
         self.focus_into_view = True
         self.host_rows = {}
         self.tabs = []
+        self.navigation = []
         self.last_click = None
         self.page_size = 1
         self.cluster_history = deque(maxlen=HISTORY_SIZE)
@@ -4159,10 +4182,10 @@ class Dashboard:
     def advance_tour(self, now):
         if self.tour_start is None:
             return False
-        elapsed = (now - self.tour_start) % 32
-        step = bisect_right((4, 9, 12, 16, 20, 24, 28), elapsed)
+        elapsed = (now - self.tour_start) % self.TOUR_CUTS[-1]
+        step = bisect_right(self.TOUR_CUTS, elapsed) - 1
         if step == 3:
-            self.city.offset = int((16 - elapsed) * 6) if self.motion else 0
+            self.city.offset = int((self.TOUR_CUTS[4] - elapsed) * 6) if self.motion else 0
         if step == self.tour_step:
             return False
         self.tour_step = step
@@ -4212,6 +4235,12 @@ class Dashboard:
         code, x, y = report
         x, y = x - 1, y - 1
         button = code & ~28
+        if button == 0 and y == 0:
+            for start, end, page in self.navigation:
+                if start <= x < end:
+                    self.go_to(page)
+                    break
+            return
         if self.view == "city":
             if button in (64, 65, 66, 67):
                 self.city.move(-1 if button in (64, 66) else 1)
@@ -4386,12 +4415,7 @@ class Dashboard:
         elif key in (curses.KEY_PPAGE, "b"):
             self.move_scroll(-self.page_size)
         elif (key in ("a", "A") and self.view != "users") or (key == "p" and self.view in ("overview", "radar", "city")):
-            self.before_users = self.view
-            self.view = "users"
-            self.users = UsersView(self.user, self.users.history)
-            self.users.pie = key == "p"
-            self.users.motion_at = time.monotonic()
-            self.last_click = None
+            self.go_to("pie" if key == "p" else "users")
         elif self.view == "city":
             self.city_key(key)
         elif self.view == "users":
@@ -4543,6 +4567,7 @@ class Dashboard:
         canvas.screen.erase()
         self.host_rows.clear()
         self.tabs.clear()
+        self.navigation.clear()
         self.process.clicked_rows.clear()
         if canvas.cols < 30 or canvas.height < 8:
             canvas.put(0, 0, "gputop · 请放大窗口", "warn")
@@ -4555,28 +4580,28 @@ class Dashboard:
             visible = [idx for idx, _ in groups]
             if self.selected not in visible:
                 self.select(min(visible, key=lambda idx: abs(idx - self.selected)))
-        if self.view not in ("users", "radar", "city") or self.process.inspected:
-            self.render_header(canvas, now)
+        proc = self.process.inspected
+        location = self.node_index, self.view, self.gpu_focus, proc.pid if proc else None
+        if canvas.motion and self.header_location is not None and location != self.header_location:
+            self.nav_at = now
+        self.header_location = location
         if self.process.inspected:
             self.page_size, progress = self.process.render_inspector(canvas, self.node)
             self.footer(canvas, "Esc 返回  ↑↓ 滚动  PgUp/PgDn 翻页", progress)
         elif self.view == "city":
-            self.page_size = self.city.render(canvas, self.idle, self.user, self.max_used, self.dense, self.demo)
+            self.page_size = self.city.render(canvas, self.idle, self.user, self.max_used, self.dense)
         elif self.view == "users":
             self.page_size = self.users.render(canvas, self.nodes, self.idle, self.max_used, self.dense, self.demo)
         elif self.view == "radar":
-            self.page_size = self.radar.render(canvas, self.idle, self.user, self.max_used, self.dense, self.demo)
+            self.page_size = self.radar.render(canvas, self.idle, self.user, self.max_used, self.dense)
         elif self.view == "overview":
             self.render_overview(canvas, now, groups)
         else:
             self.render_detail(canvas, now)
+        # The view has now synchronized its selection and counts with the sample.
+        self.render_header(canvas, now)
         if self.tour_start is not None:
-            msg = f"  DEMO   {self.tour_step+1}/8    任意键接管   q 退出  "
-            canvas.strip(canvas.height - 1, msg, "brand")
-            if canvas.cols > width(msg) + 5 and self.motion:
-                n = canvas.cols - width(msg) - 2
-                canvas.meter(canvas.height - 1, width(msg), n, (now - self.tour_start) % 32 / 32,
-                             "card_aqua", "card_edge")
+            self.render_tour(canvas, now)
         if self.help_open:
             self.render_help(canvas)
         if self.edit is not None:
@@ -4589,78 +4614,129 @@ class Dashboard:
             canvas.strip(canvas.height - 1, f"  {label} > {input_text}▏  {hint}", "focus")
         canvas.screen.refresh()
 
-    def render_header(self, canvas, now):
-        canvas.strip(0, "", "brand")
-        canvas.put(0, 1, "▂▄", "brand_aqua", True)
-        canvas.put(0, 3, "▆", "brand", True)
-        canvas.put(0, 6, "gputop", "brand", True)
+    def go_to(self, page):
+        """Handle top-level navigation without leaking a temporary GPU filter."""
+        if page == self.view and page != "users":
+            if page == "city" and self.city.terrain:
+                self.city_key("t")
+            return
+        if page == "overview":
+            if self.view in ("city", "radar"):
+                source = self.city if self.view == "city" else self.radar
+                if source.selected:
+                    self.select(source.selected[0])
+            self.restore_query()
+            self.view = "overview"
+            self.focus_into_view = True
+        elif page == "city":
+            self.toggle_city()
+        elif page == "radar":
+            self.toggle_radar()
+        elif page in ("users", "pie"):
+            if self.view != "users":
+                self.before_users = self.view
+                self.users = UsersView(self.user, self.users.history)
+                self.view = "users"
+            self.users.pie = page == "pie"
+            self.users.expanded = False
+            self.users.motion_at = time.monotonic()
+        self.last_click = None
 
-        node = self.node
+    def render_header(self, c, now):
         proc = self.process.inspected
-        location = self.node_index, self.view, self.gpu_focus, proc.pid if proc else None
-        if canvas.motion and self.header_location is not None and location != self.header_location:
-            self.nav_at = now
-        self.header_location = location
-        badge_width = min(22, max(7, (canvas.cols - 30) // 2))
-        badge_tone = "tag_" + server_accent(self.node_index)
-        badge = pad(f"▎ {node.host}", badge_width)
-        canvas.put(0, 14, badge, badge_tone, True)
+        page = "pie" if self.view == "users" and self.users.pie else self.view
+        terrain = page == "city" and self.city.terrain
+        c.strip(0, "", "brand")
+        c.put(0, 1, "▂▄", "brand_aqua", True)
+        c.put(0, 3, "▆  gputop", "brand", True)
 
-        status, _ = node.status
-        pulse = canvas.motion and node.pulsing(now)
-        mark = "◉" if pulse else ("○" if node.busy and status == "在线" else server_status_mark(status))
-        stamp_age = age(now - node.successful_at)
-        if status == "在线":
-            note = f"{stamp_age}前"
-        elif node.current:
-            note = f"{status} {stamp_age}"
-        else:
-            note = status
-        tone = ("flash_brand" if pulse else "brand_stale" if status in {"缓存", "过期", "失败"}
-                else "brand_aqua" if node.live else "brand_muted")
-
-        broad = canvas.cols >= 100
-        room_for_status = 35 if broad else 16 if canvas.cols >= 55 else 2
-        right = canvas.cols - room_for_status
-        text = f"{mark} {note}" if room_for_status > 2 else mark
-        canvas.put(0, right, shorten(text, min(18, room_for_status - 1)), tone, True)
-        if self.demo and not broad and canvas.cols >= 55:
-            canvas.put(0, canvas.cols - 5, "DEMO", "brand_muted")
-        if broad:
-            timing = (now - node.successful_at) / node.interval if node.fresh_at(now) else None
-            canvas.meter(0, right + 19, 7, timing, "brand_aqua", "brand_muted")
-            suffix = "DEMO" if self.demo else time.strftime("%H:%M:%S")
-            canvas.put(0, canvas.cols - len(suffix) - 1, suffix, "brand_muted")
-
+        items = (("overview", "集群总览"), ("city", "负载地形" if terrain else "立体机房"),
+                 ("radar", "集群雷达"), ("users", "显存排行榜"), ("pie", "显存分布"))
+        title = dict(items).get(page, "节点详情")
+        wide = c.cols >= 116 and not proc
+        x = 15
         if proc:
-            origin = "用户" if self.view == "users" else "节点"
-            full_path = f"集群 › {origin} › 进程详情 › PID {proc.pid}"
-            short_path, tiny_path = "进程详情", "进程"
-        elif self.view == "overview":
-            full_path = short_path = "集群总览"
-            tiny_path = "总览"
+            title = f"进程详情  /  PID {proc.pid}"
+        if wide:
+            for key, label in items:
+                w = width(label) + 4
+                c.band(0, x, w, f"  {label}", "nav_active" if key == page else "brand_muted", key == page)
+                self.navigation.append((x, x + w, key))
+                x += w + 1
         else:
-            full_path = "集群 › 节点详情"
-            short_path, tiny_path = "节点详情", "节点"
-        path_x = 16 + badge_width
-        path_room = right - path_x - 1
-        label = next((path for path in (full_path, short_path, tiny_path) if width(path) <= path_room), "")
-        canvas.put(0, path_x, label, "brand", True)
-        phase = effect_phase(now, self.nav_at, NAV_SECONDS) if canvas.motion else None
-        if phase is not None:
-            head = round(5 + phase * (right + 5))
-            for left, strip in ((6, "gputop"), (14, badge), (path_x, label)):
-                for start, end, glow in ((head - 9, head - 5, "brand_aqua"),
-                                         (head - 5, head + 1, "flash_brand")):
-                    prefix = clip(strip, max(0, start - left))
-                    tip = clip(strip, max(0, end - left))
-                    canvas.put(0, left + width(prefix), tip[len(prefix):], glow, True)
-            gap = path_x + width(label) + 1
-            for offset, (glyph, glow) in enumerate((("✦", "flash_brand"), ("▰", "brand_aqua"),
-                                                    ("▪", "brand_aqua"), ("·", "brand_muted"))):
-                position = head - offset
-                if gap <= position < right - 1:
-                    canvas.put(0, position, glyph, glow, True)
+            c.put(0, x, clip(title, c.cols - x - 1), "brand_aqua", True)
+            x += width(title) + 2
+
+        suffix = "DEMO" if self.demo else time.strftime("%H:%M:%S")
+        end = c.cols - 1
+        if end - x >= len(suffix) + 3:
+            end -= len(suffix)
+            c.put(0, end, suffix, "brand_muted")
+            end -= 3
+        if end <= x:
+            return
+        if proc or page in ("detail", "overview"):
+            node = self.node
+            state, _ = node.status
+            stamp = f"{age(now - node.successful_at)}前" if node.fresh_at(now) else state
+            pulse = c.motion and node.pulsing(now)
+            tone = "card_" + node.status[1]
+            status = f"{'◉' if pulse else server_status_mark(state)} {stamp}"
+            if wide and page == "detail":
+                c.put(0, x, "节点详情", "brand", True)
+                x += 10
+            if end - x >= width(status):
+                end -= width(status)
+                c.put(0, end, status, tone, True)
+                end -= 2
+            if end - x > 5:
+                label = shorten(node.host, end - x)
+                c.put(0, end - width(label), label, "brand", True)
+        elif page == "city":
+            title = f"负载 · {self.city.stamp}" if terrain else f"塔高 · {self.city.METRICS[self.city.mode][1]}"
+            c.put(0, x, clip(title, end - x), "brand_aqua", True)
+            mode = "自动旋转" if self.city.spinning and c.motion else "固定视角"
+            qty = f"{len(self.city.rows)} GPU"
+            if width(mode + title + qty) + 4 <= end - x:
+                c.put(0, end - width(qty), qty, "brand", True)
+                end -= width(qty) + 2
+            if width(mode + title) + 2 <= end - x:
+                c.put(0, end - width(mode), mode, "brand_muted")
+        else:
+            status = f"在线 {sum(n.fresh_at(now) for n in self.nodes)}/{len(self.nodes)}"
+            if width(status) + 2 <= end - x:
+                end -= width(status)
+                c.put(0, end, status, "brand_muted")
+                end -= 2
+            if page == "radar" and end - x >= 24:
+                c.put(0, x, "0%", "brand_muted")
+                for k, color in enumerate(RADAR_INK):
+                    c.put(0, x + 3 + 2*k, "▁▂▃▄▅▆▇█"[k] * 2, color, True)
+                c.put(0, x + 20, "100%", "brand_muted")
+            if page in ("users", "pie"):
+                scope = ("仅空闲  " if self.idle else "") + (f"/ {self.users.query}" if self.users.query else "")
+                c.put(0, x, shorten(scope, end - x), "brand_aqua")
+
+    def render_tour(self, c, now):
+        y = c.height - 1
+        step = max(0, self.tour_step)
+        labels = ("总览", "负载", "显存", "地形", "节点", "排行", "分布", "雷达")
+        c.strip(y, "", "panel")
+        c.put(y, 1, f" DEMO  {step+1}/{len(labels)} ", "focus_aqua", True)
+        hint = "任意键接管   q 退出" if c.cols >= 44 else "q 退出"
+        end = c.cols - width(hint) - 2
+        c.put(y, end, hint, "brand_muted")
+        if end >= 82:
+            x = (end + 14 - len(labels) * 8) // 2
+            for i, label in enumerate(labels):
+                c.put(y, x + 8*i, " " + label + " ", "nav_active" if i == step else "card_muted", i == step)
+        elif end > 28:
+            c.put(y, 16, labels[step], "brand_aqua", True)
+        if c.motion and c.cols >= 136:
+            cuts = self.TOUR_CUTS
+            elapsed = (now - self.tour_start) % cuts[-1]
+            phase = (elapsed - cuts[step]) / (cuts[step + 1] - cuts[step])
+            c.meter(y, 15, 7, phase, "card_aqua", "card_edge")
 
     def track_load(self, now):
         if now >= self.history_due and any(node.current or node.error for node in self.nodes):
@@ -4681,10 +4757,11 @@ class Dashboard:
         mw = w - lw - nw
         lx, nx, mx = 1, lw + 3, lw + nw + 5
         for x, columns, title, edge, tone in (
-                (lx, lw, "平均负载", "ink_blue", "card_aqua"),
-                (nx, nw, "空闲 GPU", "good" if idle else "rule", "card_good"),
-                (mx, mw, "显存占用", "ink_purple", "card_violet")):
-            c.box(1, x, columns, 7, edge)
+                (lx, lw, "平均负载", "edge_aqua", "card_aqua"),
+                (nx, nw, "空闲 GPU", "edge_mint" if idle else "rule", "card_good"),
+                (mx, mw, "显存占用", "edge_violet", "card_violet")):
+            c.box(1, x, columns, 7, "rule")
+            c.put(1, x + 2, "─" * width(title), edge, True)
             c.put(2, x + 2, title, tone, True)
 
         load = average_load(gpus)
@@ -4707,7 +4784,7 @@ class Dashboard:
 
         valid = any(g.util is not None and g.memory_ratio is not None for g in gpus)
         val = str(idle) if valid else "—"
-        digits = paint_digits(c, 3, nx + 2, val, "telemetry_cpu" if idle else "card_muted")
+        digits = paint_digits(c, 3, nx + 2, val, "card_good" if idle else "card_muted")
         denom = f"/{len(gpus)}" if gpus else ""
         c.put(5, nx + 3 + digits, clip(denom, nw - digits - 5), "card_muted", True)
         label = f"节点在线 {online}/{len(self.nodes)}"
@@ -4733,7 +4810,7 @@ class Dashboard:
             amount += "*"
         c.put(6, mx + 2, shorten(amount, mw - 4), "card", True)
         if total and len(known) == len(gpus):
-            free = f"余 {max(0, total-used)/1024:.0f}G"
+            free = f"余 {sum(g.available_mib for g in known)/1024:.0f}G"
             if width(free + amount) + 6 <= mw:
                 c.put(6, mx + mw - width(free) - 2, free, "card_muted")
 
@@ -4793,14 +4870,17 @@ class Dashboard:
             node = self.nodes[index]
             focused = index == self.selected
             accent = server_accent(index)
+            edge = "rule"
+            if focused:
+                edge = {"aqua": "edge_aqua", "violet": "edge_violet", "good": "edge_mint"}.get(accent, "rule")
             if kind == "divider":
-                canvas.put(y, 0, "╰" + "─" * (canvas.cols - 2) + "╯", accent if focused else "rule", focused)
+                canvas.put(y, 0, "╰" + "─" * (canvas.cols - 2) + "╯", edge)
                 continue
             if kind == "node":
                 self.host_strip(canvas, y, index, now)
             elif grid:
-                canvas.put(y, 0, "▌" if focused else "│", accent, focused)
-                canvas.put(y, canvas.cols - 1, "│", "rule")
+                canvas.put(y, 0, "▎" if focused else "│", accent if focused else "rule", focused)
+                canvas.put(y, canvas.cols - 1, "│", edge)
                 if kind == "gap":
                     continue
                 batch, line = data
@@ -4810,8 +4890,9 @@ class Dashboard:
                 self.render_gpu(canvas, y, columns, node, data)
             self.host_rows[y] = index
 
-        progress = f"{self.scroll + 1}–{self.scroll + len(page)}/{len(rows)}" if page else ""
-        self.footer(canvas, "Enter 详情  z 立体机房  w 雷达  a 排行  p 饼图  i 空闲  v 布局  u 筛选  r 刷新  m 动效  ? 帮助  q 退出", progress)
+        progress = (f"{self.scroll + 1}–{self.scroll + len(page)}/{len(rows)}"
+                    if page and len(page) < len(rows) else "")
+        self.footer(canvas, "Enter 详情  z 机房  w 雷达  a 排行  p 分布  i 空闲  u 用户  v 布局  m 动效  ? 帮助  q 退出", progress)
 
     def render_card_line(self, canvas, y, node, batch, line, *, inset=1):
         cards_per_row = len(batch)
@@ -4827,37 +4908,39 @@ class Dashboard:
         status, tone = node.status
         focused = index == self.selected
         accent = server_accent(index)
-        base = "focus" if focused else "panel"
         name = shorten(node.host, max(7, c.cols // 4 - 3))
-        badge = f" {'▶' if focused else '▎'} {name} "
-        c.strip(y, "", base)
-        c.put(y, 0, badge, ("chip_" if focused else "tag_") + accent, True)
-        x = width(badge) + 1
-        state = f" {server_status_mark(status)} {status} "
+        badge = f" {'▸' if focused else '▎'} {name} "
+        c.strip(y, "", "panel")
+        c.put(y, 0, badge, "chip_" + accent if focused else "tag_" + accent, True)
+        x = width(badge) + 2
+        state = server_status_mark(status) if status == "在线" else f"{server_status_mark(status)} {status}"
         c.put(y, x, state, "card_" + tone, True)
-        x += width(state) + 1
+        x += width(state) + 2
         text = self.node_message(node, now)
         if not node.fresh_at(now):
-            c.put(y, x, shorten(text, max(0, c.cols - x - 1)), base)
+            c.put(y, x, shorten(text, max(0, c.cols - x - 1)), "card_muted")
             return
         snap = node.current
         telemetry = snap.telemetry
         if c.cols >= 110:
             text += f"  ·  {age(now - node.successful_at)}前"
-        c.put(y, x, shorten(text, max(0, c.cols - x - 1)), base)
+        ink = "card_warn" if snap.gpu_warning or snap.warning else "brand_muted"
+        c.put(y, x, shorten(text, max(0, c.cols - x - 1)), ink)
         x += width(text) + 2
-        end = c.cols - 1
+        end = c.cols - 2
+        idle = sum(g.idle(self.max_used) for g in snap.gpus)
         for label, value, channel in (
-                ("空闲", f"{sum(g.idle(self.max_used) for g in snap.gpus)}/{len(snap.gpus)}", "good"),
-                ("GPU", percent(average_load(snap.gpus)), "aqua"),
-                ("CPU", percent(telemetry.cpu), "warn"),
-                ("RAM", ram_percent(telemetry), "violet")):
-            item = f" {label} {value:>4} "
-            if end - width(item) < x:
+                ("空闲", f"{idle}/{len(snap.gpus)}", "card_good" if idle else "card_muted"),
+                ("GPU", percent(average_load(snap.gpus)), "card_aqua"),
+                ("CPU", percent(telemetry.cpu), "card"),
+                ("RAM", ram_percent(telemetry), "card")):
+            n = width(label) + max(4, width(value)) + 1
+            if end - n < x:
                 break
-            end -= width(item)
-            c.put(y, end, item, "tag_" + channel, True)
-            end -= 1
+            end -= n
+            c.put(y, end, label, "card_muted")
+            c.put(y, end + n - width(value), value, channel, True)
+            end -= 3
 
     def node_message(self, node, now):
         if node.error:
@@ -4903,8 +4986,8 @@ class Dashboard:
 
     def render_tabs(self, canvas, *, underline):
         room = canvas.cols - 4
-        labels = [f"  {shorten(node.host, min(18, room - 6))}  " for node in self.nodes]
-        sizes = [width(label) + 2 for label in labels]
+        labels = [f" {shorten(node.host, min(18, room - 6))}  " for node in self.nodes]
+        sizes = [width(label) + 3 for label in labels]
         start = self.selected
         occupied = sizes[start]
         while start > 0 and occupied + sizes[start - 1] <= room:
@@ -4923,17 +5006,14 @@ class Dashboard:
                 break
             node = self.nodes[i]
             selected = i == self.selected
-            accent = server_accent(i)
             state, tone = node.status
-            label = "▸" + labels[i][1:] if selected else labels[i]
-            body = "chip_" + accent if selected else "tab_bar"
-            canvas.band(3, col, end - col, label + server_status_mark(state), body, selected)
-            canvas.put(3, end - 1, server_status_mark(state), body if selected else "tab_" + tone)
-            if selected:
-                if underline:
-                    canvas.put(4, col, "▀" * (end - col), accent, True)
-            elif underline:
-                canvas.put(4, col, "▀" * 2, accent, True)
+            body = "chip_aqua" if selected else "tab_bar"
+            marker = "▸" if selected else server_status_mark(state)
+            canvas.band(3, col, end - col, " " + marker + labels[i], body, selected)
+            if selected and underline:
+                canvas.put(4, col, "─" * (end - col), "aqua", True)
+            if not selected:
+                canvas.put(3, col + 1, marker, "tab_" + tone)
             self.tabs.append((col, end, i))
             col = end + 1
             end_index = i + 1
@@ -4969,13 +5049,13 @@ class Dashboard:
 
         full = canvas.height >= 28 and canvas.cols >= 105
         known = f"{sum(value > 0 for value in utilization)}/{len(utilization)} 有负载" if utilization else "—"
-        cpu_detail = " · ".join(part for part in (
+        cpu_detail = "  ".join(part for part in (
             f"{telemetry.logical_cpus} 核" if telemetry.logical_cpus else "",
-            f"1m {telemetry.load_1m:.2f}" if telemetry.load_1m is not None else "",
+            f"1m {telemetry.load_1m:.1f}" if telemetry.load_1m is not None else "",
         ) if part)
         ram_total = system_memory(telemetry)
         metrics = (
-            ("CPU", "cpu", cpu_text, cpu_detail, telemetry.cpu, "telemetry_cpu"),
+            ("CPU", "cpu", cpu_text, cpu_detail, telemetry.cpu, "card_aqua"),
             ("RAM", "ram", ram_text, ram_total, None if telemetry.ram_ratio is None else telemetry.ram_ratio * 100,
              "card_violet"),
             ("GPU 平均", "gpu_mean", gpu_text, known, gpu_load, "card_aqua"),
@@ -5001,13 +5081,13 @@ class Dashboard:
             if full:
                 for dy in range(3):
                     canvas.band(y + dy, left, room, "", "card")
-                    canvas.put(y + dy, left, "▎", label_tone)
+                    canvas.put(y + dy, left, "▏", "card_edge")
                 # A fixed numeric gutter keeps the meters steady when crossing 10% or 100%.
                 digits = value.rstrip("%")
-                start = left + (3 - len(digits)) * 4 + 1
+                start = left + (3 - len(digits)) * 2 + 1
                 paint_digits(canvas, y, start, digits, value_tone)
                 if value.endswith("%"):
-                    canvas.put(y + 2, left + 12, "%", label_tone, True)
+                    canvas.put(y + 2, start + len(digits) * 4, "%", label_tone, True)
                 anchor = left + 15
                 inner = room - 16
                 canvas.put(y, anchor, name, label_tone, True)
@@ -5096,7 +5176,6 @@ class Dashboard:
     def render_detail(self, canvas, now):
         node = self.node
         status, tone = node.status
-        canvas.put(1, 0, "▎", "focus_aqua", True)
         canvas.put(1, 2, self.node_message(node, now), "muted" if status == "在线" else tone)
         if status != "在线":
             state = f"{server_status_mark(status)} {status}"
@@ -5108,7 +5187,7 @@ class Dashboard:
             phase = effect_phase(now, self.nav_at, NAV_SECONDS)
             if phase is not None:
                 left, right, _ = next(tab for tab in self.tabs if tab[2] == self.selected)
-                paint_navigation_arc(canvas, 2, (left + right) // 2, server_accent(self.selected), phase)
+                paint_navigation_arc(canvas, 2, (left + right) // 2, "aqua", phase)
         panel_y = self.render_node_telemetry(canvas, node, telemetry_y)
         if self.gpu_focus and canvas.height < 12:
             canvas.put(panel_y, 2, "请放大窗口查看全部 GPU", "muted")
@@ -5155,8 +5234,8 @@ class Dashboard:
         left, right = x + 2, x + room - 2
         history = node.history.get(gpu.uuid, ())
         load = None if gpu.util is None else gpu.util / 100
-        # A two-line scope shares its time axis with the live load readout.
-        wave_w = min(30, (room - 4) // 3) if room >= 43 else 0
+        # Leave enough room for the capacity label and meters alongside the trace.
+        wave_w = min(32, (room - 4) // 3) if room >= 48 else 0
         boundary = right - wave_w - 2 if wave_w else right
         aqua = "card_aqua" if live else "card_muted"
         violet = "card_violet" if live else "card_muted"
@@ -5167,23 +5246,32 @@ class Dashboard:
             metric = (gpu.uuid, key)
             c.put(y + dy, left, label, "card_muted")
             c.put(y + dy, left + 5, value.rjust(4), c.metric_tone(node, metric, hue), True)
-            c.meter(y + dy, left + 10, boundary - left - 10, ratio, hue, "card_edge",
+            c.meter(y + dy, left + 11, boundary - left - 11, ratio, hue, "card_edge",
                     peak=recent_peak(history) if dy == 1 and live else None, sweep=c.sweep(node, metric))
         if wave_w:
-            for row, wave in enumerate(braille_plot(history, wave_w, 2, stretch=True, thick=True)):
-                c.put(y + 1 + row, right - wave_w, wave, aqua)
-        capacity = memory(gpu)
-        c.put(y + 3, left, shorten(capacity, right - left), c.metric_tone(node, (gpu.uuid, "capacity"), violet), True)
-        if gpu.memory_ratio is not None:
-            free = gpu.free_memory_label()
-            if width(capacity) + width(free) + 1 <= right - left:
-                c.put(y + 3, right - width(free), free, "card_good" if state == "idle" else "card_muted")
+            trace = braille_plot(history, wave_w, 3, stretch=True, thick=True)
+            for row, wave in enumerate(trace):
+                hue = ("rail_aqua_tip", "card_aqua", "rail_aqua")[row] if live else "card_muted"
+                c.put(y + 1 + row, right - wave_w, wave, hue)
+        capacity = memory(gpu).rstrip("G").replace("/", " / ") + " GiB"
+        c.put(y + 3, left, "用量", "card_muted")
+        c.put(y + 3, left + 6, shorten(capacity, boundary - left - 6),
+              c.metric_tone(node, (gpu.uuid, "capacity"), violet), True)
         owner = node.current.owner_summary(gpu.uuid) or "—"
+        if wave_w and gpu.memory_ratio is not None:
+            free = f"可用 {gpu.available_mib / 1024:.1f} GiB"
+            right -= width(free)
+            c.put(y + 4, right, free, "card" if state == "idle" else "card_muted")
+            right -= 2
+        elif gpu.memory_ratio is not None and width(capacity) + 16 <= right - left:
+            free = gpu.free_memory_label()
+            c.put(y + 3, right - width(free), free, "card_muted")
         if not wave_w:
             trace = braille_plot(history, 11, 1, stretch=True)[0]
             c.put(y + 4, right - 11, trace, aqua)
             right -= 12
-        c.put(y + 4, left, shorten(owner, right - left), "card" if live else "card_muted", True)
+        c.put(y + 4, left, "用户", "card_muted")
+        c.put(y + 4, left + 6, shorten(owner, right - left - 6), "card" if live else "card_muted", True)
 
     def render_device_panel(self, canvas, cards, y):
         node = self.node
@@ -5230,7 +5318,7 @@ class Dashboard:
         canvas.screen.erase()
         canvas.strip(0, "  gputop  /  快捷键", "brand")
         lines = [
-            "总览    ↑↓ 选节点 · Enter / 双击进入",
+            "总览    ↑↓ 选节点 · Enter / 双击进入 · 宽屏点击顶栏切换视图",
             "机房    z 开关 · ↑↓ 选卡 · Tab 切换塔高指标 · Enter 该卡进程 · PgUp/PgDn 翻页",
             "地形    机房按 t 切换负载历史 · ←→ 逐次回看 · 白线是当前卡 · 0 回到最新",
             "视角    [ ] 旋转 · 空格 定格/继续 · 0 复位 · m 开关全局动效",
@@ -5262,20 +5350,24 @@ class Dashboard:
         right = f" {progress} " if progress else ""
         canvas.strip(y, "", "panel")
         end = canvas.cols - width(right)
-        canvas.put(y, end, right, "brand_muted")
+        canvas.put(y, end, right, "card_muted")
+        items = [entry for entry in text.split("  ") if entry]
+        # Keep the back key visible when secondary hints no longer fit.
+        back = next((item for item in items if item.startswith(("q ", "Esc "))), None)
+        if back and width(back) + 4 < end:
+            items.remove(back)
+            end -= width(back) + 3
+            canvas.put(y, end, " " + back, "brand_muted")
         x = 1
-        for item in text.split("  "):
+        for item in items:
             key, _, desc = item.partition(" ")
-            if not key:
-                continue
             room = width(item) + 2
             if x + room > end:
                 break
-            tone = {"z": "chip_aqua", "w": "tag_aqua", "a": "tag_warn", "p": "tag_violet",
-                    "i": "tag_good", "q": "tag_rose"}.get(key, "focus")
-            canvas.put(y, x, f" {key} ", tone, True)
-            canvas.put(y, x + width(key) + 3, desc, "panel")
+            canvas.put(y, x, f" {key} ", "focus_aqua" if x == 1 else "focus", True)
+            canvas.put(y, x + width(key) + 3, desc, "brand_muted")
             x += room + 1
+
 
     async def run(self, screen):
         palette = Palette(enabled=self.color_enabled)

@@ -226,7 +226,6 @@ class City(unittest.TestCase):
         self.app.handle("z")
         self.assertEqual(self.app.view, "city")
 
-
     def test_terrain_tracks_history_gaps_and_current_data_separately(self):
         self.app.motion = False
         self.render()
@@ -273,6 +272,54 @@ class City(unittest.TestCase):
         self.assertIn(("city", True, False), seen)
         self.assertIn(("users", False, True), seen)
         self.assertEqual(self.app.view, "overview")
+
+    def test_header_buttons_restore_filters_without_stale_counts(self):
+        def click(target):
+            self.render()
+            left, right = next((l, r) for l, r, key in self.app.navigation if key == target)
+            self.app.handle((0, (left + right) // 2 + 1, 1))
+
+        self.assertIn("9 GPU", self.render().splitlines()[0])
+        self.app.handle("i")
+        self.assertIn("2 GPU", self.render().splitlines()[0])
+        self.app.handle("i")
+        self.app.process.query = "train"
+        self.app.handle("\n")
+        self.assertEqual(self.app.view, "detail")
+        self.assertEqual(self.app.process.query, "gpu:1")
+        click("overview")
+        self.assertEqual(self.app.process.query, "train")
+        click("pie")
+        self.assertTrue(self.app.users.pie)
+        click("users")
+        self.assertFalse(self.app.users.pie)
+        click("radar")
+        self.assertEqual(self.app.view, "radar")
+        click("city")
+        self.assertEqual(self.app.view, "city")
+        self.render(80, 24)
+        self.assertEqual(self.app.navigation, [])
+
+    def test_terrain_sidebar_follows_cursor_and_hit_targets(self):
+        self.app.handle("t")
+        self.app.handle("h")
+        self.render()
+        target = 2
+        x, y = next((xy for xy, i in self.city.hits.items() if xy[0] >= 112 and i == target))
+        self.app.handle((0, x + 1, y + 1))
+        self.assertEqual(self.city.index, target)
+        host, gpu = self.city.selected
+        expected = self.nodes[host].history[gpu.uuid][-2]
+        self.assertEqual(self.city.sample(self.nodes[host], gpu), expected)
+        self.assertIn(g.percent(expected), self.render().splitlines()[y])
+
+    def test_memory_free_reading_and_estimate_agree_across_views(self):
+        gpu = self.nodes[0].current.gpus[0]
+        for free, expected in [(1024, 1024), (None, 3072), (5000, 3072)]:
+            card = g.replace(gpu, total=4096, used=1024, free=free)
+            self.assertEqual(card.available_mib, expected)
+            self.assertEqual(card.free_memory_label(), f"余{expected/1024:.1f}G")
+        self.assertEqual(g.replace(gpu, total=None).free_memory_label(), "—")
 
 
 class DemoTour(unittest.TestCase):
